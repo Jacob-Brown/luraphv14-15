@@ -281,10 +281,16 @@ impl Session {
         deadline: &Deadline<'_>,
         hard: Option<Duration>,
         idle: Option<Duration>,
+        give_up: Option<(&[u8], Duration)>,
     ) -> Result<Vec<u8>> {
         let start = Instant::now();
         let finder = memmem::Finder::new(end);
         let mut cursor = 0;
+        // When `give_up`'s needle appears in the output, the process has
+        // shown it will not produce `end` soon (a salvaged dump from a
+        // swallowed watchdog abort, in a run that would spin forever):
+        // stop waiting a grace period after it first shows.
+        let mut give_up_at: Option<Instant> = None;
         loop {
             if let Some(index) = finder.find(&self.buffered[cursor..]) {
                 let at = cursor + index;
@@ -292,6 +298,16 @@ impl Session {
                 let mut message = std::mem::replace(&mut self.buffered, rest);
                 message.truncate(at);
                 return Ok(message);
+            }
+            if let Some((needle, grace)) = give_up {
+                if give_up_at.is_none()
+                    && memmem::find(&self.buffered, needle).is_some()
+                {
+                    give_up_at = Some(Instant::now() + grace);
+                }
+                if give_up_at.is_some_and(|at| Instant::now() >= at) {
+                    anyhow::bail!("gave up waiting (salvage dump seen, no end of run)");
+                }
             }
             cursor = self.buffered.len().saturating_sub(end.len() - 1);
             let mut wait = deadline.remaining()?.min(Duration::from_millis(100));

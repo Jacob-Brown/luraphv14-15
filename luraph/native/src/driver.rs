@@ -130,6 +130,9 @@ fn enable_last(job: &Job<'_>, skip: &mut Vec<u64>, cfg: &mut Map<String, Value>)
 /// What the output has.
 pub enum Outcome {
     Lifted(lift::Stats),
+    /// Lifted, but below the minimum completeness: the output is withheld
+    /// instead of shown (see `lift::Stats::presentable`).
+    BelowThreshold(lift::Stats),
     /// The text that a loader without a VM runs, and why it does not compile.
     Loaded(Option<String>),
     /// Only what the script does when it runs, and why.
@@ -230,17 +233,29 @@ fn raised_retry(
     start: Instant,
 ) -> lift::Stats {
     // A retry lift doubles the time on files whose captures already took
-    // minutes; the first lift's output stands then.
-    if stats.blocks() == 0 || crate::lower::budget_is_tuned() || start.elapsed() > Duration::from_secs(180) {
+    // minutes; the first lift's output stands then — unless it would be
+    // withheld as incomplete anyway, in which case the retry is worth it.
+    let presentable = stats.presentable();
+    if (stats.blocks() == 0 && stats.constants == 0 && presentable)
+        || crate::lower::budget_is_tuned()
+        || (presentable && start.elapsed() > Duration::from_secs(180))
+    {
         return stats;
     }
     let Ok(first) = fs::read(&config.dpath) else {
         return stats;
     };
     let blocks = stats.blocks();
+    let detail = if blocks > 0 {
+        format!(
+            "{blocks} block{} not lifted",
+            if blocks == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("only {:.1}% of functions fully lifted", stats.share())
+    };
     crate::ui::warn(&format!(
-        "[*] {blocks} block{} not lifted: lifting again with a copy budget of 20000",
-        if blocks == 1 { "" } else { "s" }
+        "[*] {detail}: lifting again with a copy budget of 20000"
     ));
     crate::lower::raise_budget();
     let again = lift::run(root, harness, config);
@@ -656,6 +671,24 @@ pub fn run(
             if !args.debug {
                 let _ = fs::remove_file(&dpath);
             }
+        } else if !functions.presentable() {
+            // Below the minimum completeness the output is not shown:
+            // it is deleted (kept only as a debug artifact) and the file
+            // reports as failed instead of presenting partial code.
+            let why = if functions.invalid {
+                "the lifted output is not valid Luau".to_owned()
+            } else {
+                format!(
+                    "only {:.1}% of functions were fully lifted (minimum {}%)",
+                    functions.share(),
+                    lift::min_complete()
+                )
+            };
+            progress!("[!] devirtualization incomplete: {why}; output withheld");
+            if !args.debug {
+                let _ = fs::remove_file(&dpath);
+            }
+            return Ok((dpath, Outcome::BelowThreshold(functions)));
         } else {
             let nil_calls = code.matches("(nil)(").count();
             if nil_calls < 50 || nil_calls.saturating_mul(100) < code.split('\n').count() {

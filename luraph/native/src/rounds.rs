@@ -83,7 +83,17 @@ impl<'a> Runtime<'a> {
             return false;
         }
         self.tried = true;
-        let settings = trace_settings(self.input, &self.once_file, self.input.cfg, self.timeout());
+        // A run the watchdog had to stop (cut) often never answers in
+        // serve mode either, so probing it can burn a whole execution
+        // (tens of seconds on loader scripts) before timing out. Probe
+        // those briefly; some cut runs do serve, and the live session is
+        // worth far more than the probe costs when it works.
+        let probe = if trace::is_cut(self.input.run_text) {
+            self.timeout().min(Duration::from_secs(45))
+        } else {
+            self.timeout()
+        };
+        let settings = trace_settings(self.input, &self.once_file, self.input.cfg, probe);
         let result = Live::start(self.harness, settings, deadline).and_then(|(live, first)| {
             let served = trace::contract(&first.body);
             if flag("DEOB_SERVE_DIFF") {

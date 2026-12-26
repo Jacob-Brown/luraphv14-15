@@ -72,6 +72,21 @@ impl Stats {
         self.functions.saturating_sub(self.incomplete + self.failed)
     }
 
+    /// Percentage of functions lifted with all of their code.
+    pub fn share(&self) -> f64 {
+        if self.functions == 0 {
+            return 0.0;
+        }
+        f64::from(self.whole()) * 100.0 / f64::from(self.functions)
+    }
+
+    /// Whether the output may be shown: at least the minimum share of
+    /// functions fully lifted, and valid Luau. Below that the output is
+    /// withheld (see the driver).
+    pub fn presentable(&self) -> bool {
+        !self.invalid && self.share() >= min_complete()
+    }
+
     pub fn verdict(&self) -> Verdict {
         let gaps = self.errors + self.fallbacks + self.constants + self.runtime;
         if self.failed >= self.functions {
@@ -92,6 +107,15 @@ impl Stats {
             .is_err_and(|error| error.to_string().starts_with(textpass::INVALID));
         Ok(())
     }
+}
+
+/// The minimum completeness (percent of functions with all their code)
+/// for a lifted output to be shown. `DEOB_MIN_COMPLETE` overrides.
+pub fn min_complete() -> f64 {
+    env::var("DEOB_MIN_COMPLETE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .map_or(80.0, |value| value.clamp(0.0, 100.0))
 }
 
 fn limit(key: &str, default: u64) -> Duration {
@@ -181,5 +205,28 @@ mod tests {
             ..Stats::default()
         };
         assert_eq!(nothing.verdict(), Verdict::Failed);
+    }
+
+    #[test]
+    fn share_and_presentable() {
+        let stats = Stats {
+            functions: 4,
+            incomplete: 1,
+            ..Stats::default()
+        };
+        assert_eq!(stats.share(), 75.0);
+        assert!(!stats.presentable());
+        let stats = Stats {
+            functions: 4,
+            ..Stats::default()
+        };
+        assert!(stats.presentable());
+        let invalid = Stats {
+            functions: 4,
+            invalid: true,
+            ..Stats::default()
+        };
+        assert!(!invalid.presentable());
+        assert_eq!(Stats::default().share(), 0.0);
     }
 }

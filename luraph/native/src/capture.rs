@@ -495,15 +495,25 @@ impl Live {
             prefix,
             modules: 0,
         };
-        let first = live.reply(deadline, input.timeout)?;
+        let first = live.reply(deadline, input.timeout, true)?;
         Ok((live, first))
     }
 
-    fn reply(&mut self, deadline: &Deadline<'_>, timeout: Duration) -> Result<Trace> {
+    fn reply(&mut self, deadline: &Deadline<'_>, timeout: Duration, probe: bool) -> Result<Trace> {
         let end = format!("{}ENVLOG-END", self.prefix);
-        let bytes = self
-            .session
-            .receive(end.as_bytes(), deadline, Some(timeout), None)?;
+        // On the first reply (the probe), a salvaged PROTOS dump that is
+        // not followed by the end of the run means the script is spinning
+        // on a swallowed abort and will never serve: stop waiting then
+        // instead of burning the whole probe timeout.
+        let salvage = format!("{}PROTOS ", self.prefix);
+        let give_up = probe.then_some((salvage.as_bytes(), Duration::from_secs(4)));
+        let bytes = self.session.receive(
+            end.as_bytes(),
+            deadline,
+            Some(timeout),
+            None,
+            give_up,
+        )?;
         let text = String::from_utf8_lossy(&bytes);
         let begin = format!("{}ENVLOG-BEGIN", self.prefix);
         let (_, body) = text
@@ -548,7 +558,7 @@ impl Live {
             self.session
                 .send(format!("__S(table.unpack(require(\"./{name}\")))\n").as_bytes())?;
         }
-        self.reply(deadline, timeout)
+        self.reply(deadline, timeout, false)
     }
 }
 
