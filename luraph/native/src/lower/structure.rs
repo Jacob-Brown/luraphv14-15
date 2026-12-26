@@ -5,11 +5,10 @@ use super::ir::*;
 use super::nest;
 use super::render::Renderer;
 use super::simplify::{Part, calls, parts, stmt_parts};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Statements that may be copied to remove jumps. `DEOB_SPLIT_LIMIT` raises
 /// it for functions whose shared code the default cannot flatten.
@@ -20,8 +19,12 @@ const FEW: usize = 32;
 /// Luau cannot parse code nested much deeper.
 const DEEP: usize = 150;
 
-/// A copy budget raised for the automatic second lift, in statements.
-static RAISED: AtomicUsize = AtomicUsize::new(0);
+// A copy budget raised for the automatic second lift, in statements.
+// Per thread: files are lifted in parallel, and one file's raised retry
+// must not leak its budget (or lose it) into another's.
+thread_local! {
+    static RAISED: Cell<usize> = const { Cell::new(0) };
+}
 
 /// The copy budget, in statements, from `DEOB_SPLIT_LIMIT`, a raised retry,
 /// or the default.
@@ -29,7 +32,7 @@ fn split_limit() -> usize {
     env::var("DEOB_SPLIT_LIMIT")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .map_or(SPLIT_LIMIT.max(RAISED.load(Ordering::Relaxed)), |value| {
+        .map_or(SPLIT_LIMIT.max(RAISED.with(Cell::get)), |value| {
             value.clamp(FEW, 200_000)
         })
 }
@@ -41,12 +44,12 @@ pub fn budget_is_tuned() -> bool {
 
 /// Gives the next lift a bigger copy budget, to lift what the default missed.
 pub fn raise_budget() {
-    RAISED.store(20_000, Ordering::Relaxed);
+    RAISED.with(|raised| raised.set(20_000));
 }
 
 /// Puts the copy budget back to its default.
 pub fn reset_budget() {
-    RAISED.store(0, Ordering::Relaxed);
+    RAISED.with(|raised| raised.set(0));
 }
 
 /// The places of the bits that are set.

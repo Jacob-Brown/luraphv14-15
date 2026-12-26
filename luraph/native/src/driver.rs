@@ -55,9 +55,63 @@ fn trace_input<'a>(
     }
 }
 
-fn strings(job: &Job<'_>, capture: &mut Trace) -> Result<()> {
-    if let Some(strings) = capture.take_strings().filter(|text| !text.is_empty()) {
-        fs::write(job.path(".strings.txt"), strings)?;
+/// One quoted strings-file entry back to its bytes (the harness escapes
+/// control and high bytes as `\ddd`, quotes and newlines named).
+fn unquote(line: &str) -> Option<Vec<u8>> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return None;
+    }
+    let mut out = Vec::with_capacity(line.len());
+    let mut i = 1;
+    while i < bytes.len() - 1 {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match *bytes.get(i)? {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'0'..=b'9' => {
+                let mut value = 0u32;
+                let mut digits = 0;
+                while digits < 3
+                    && let Some(b'0'..=b'9') = bytes.get(i).copied()
+                {
+                    value = value * 10 + (bytes[i] - b'0') as u32;
+                    i += 1;
+                    digits += 1;
+                }
+                out.push(value as u8);
+                continue;
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+fn strings(job: &Job<'_>, capture: &mut Trace, known: &[Vec<u8>]) -> Result<()> {
+    if let Some(text) = capture.take_strings().filter(|text| !text.is_empty()) {
+        // The loader reads a whole chunk source through the same string
+        // hook as real data: those entries are the chunk files' business,
+        // not strings the script ever sees.
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| match unquote(line) {
+                Some(bytes) => !known.iter().any(|source| *source == bytes),
+                None => true,
+            })
+            .collect();
+        if !kept.is_empty() {
+            fs::write(job.path(".strings.txt"), format!("{}\n", kept.join("\n")))?;
+        }
     }
     Ok(())
 }
@@ -259,7 +313,7 @@ pub fn run(
         capture.remove_p2d();
         capture.remove_p2d_miss(&path2d_cache);
         capture.take_chunks();
-        strings(job, &mut capture)?;
+        strings(job, &mut capture, &[source.to_vec()])?;
         trace::report(&capture.body);
         return Ok((save_trace(job, &capture, &[], None)?, Outcome::Trace(None)));
     }
@@ -274,10 +328,16 @@ pub fn run(
     };
     let precheck_keys = precheck_keys(job);
     let (patched, mut programs, prechecks) = if let Some(ast) = &ast {
-        let hooked =
-            instrument::hooks(ast, source_path, source, job.plugin, None, &precheck_keys)
-                .context("AST parse failed")?;
-        (hooked.source, hooked.programs, hooked.prechecks)
+        match instrument::hooks(ast, source_path, source, job.plugin, None, &precheck_keys) {
+            Ok(hooked) => (hooked.source, hooked.programs, hooked.prechecks),
+            // A dialect the bundled parser does not speak (Luraph's Lua
+            // output uses `goto`, bitwise operators and hex floats): the
+            // file cannot be hooked, but it can still be traced.
+            Err(error) => {
+                progress!("[!] could not parse the script for hooking ({error:#}); tracing it unhooked");
+                (source.to_vec(), Vec::new(), Vec::new())
+            }
+        }
     } else {
         (source.to_vec(), Vec::new(), Vec::new())
     };
@@ -316,6 +376,7 @@ pub fn run(
 
     let mut skip = Vec::new();
     let mut chunks: Chunks = Vec::new();
+    let mut chunk_sources: Vec<Vec<u8>> = Vec::new();
     let mut chunk_keys = HashSet::new();
     let mut chunk_paths = Vec::new();
     let mut trapped = None::<Trace>;
@@ -352,6 +413,7 @@ pub fn run(
         capture.remove_p2d();
         let mut added = 0;
         for (key, source) in capture.take_chunks() {
+            chunk_sources.push(source.clone());
             if !chunk_keys.insert(key.clone()) {
                 continue;
             }
@@ -467,7 +529,9 @@ pub fn run(
             progress!("[*] {unscrambled} function(s) scrambled by LPH_CRASH(): dumped as created");
         }
     }
-    strings(job, &mut result)?;
+    let mut known: Vec<Vec<u8>> = chunk_sources.clone();
+    known.push(source.to_vec());
+    strings(job, &mut result, &known)?;
     trace::report(&result.body);
     if let Some(names) = trace::unknown_functions(&result.body) {
         crate::ui::warn(&format!(

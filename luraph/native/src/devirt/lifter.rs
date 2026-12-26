@@ -826,7 +826,7 @@ impl<'p, 'f> Lifter<'p, 'f> {
             return unsupported(format!("register index {}", val_text(key)));
         };
         match self.stack_base {
-            Some(_) if n < 1 => {
+            Some(_) if n < 1 && !self.model.v14 => {
                 return unsupported(format!("read below the stack VM's frame (register {n})"));
             }
             None if n < 0 || (1025..800_000).contains(&n) => {
@@ -907,7 +907,7 @@ impl<'p, 'f> Lifter<'p, 'f> {
             return Ok(());
         }
         match self.stack_base {
-            Some(_) if n < 1 => {
+            Some(_) if n < 1 && !self.model.v14 => {
                 return unsupported(format!("store below the stack VM's frame (register {n})"));
             }
             None if n < 0 || (1025..800_000).contains(&n) => {
@@ -1086,6 +1086,7 @@ impl<'p, 'f> Lifter<'p, 'f> {
             },
             Val::Boxed(index) => Rc::new(Expr::Upval(Up(*index, None))),
             Val::Nil | Val::Bool(_) | Val::Num(_) | Val::Str(_) => constant(value.clone()),
+            Val::Table(_) => return self.value_of(value.clone()),
             Val::List(list) => Rc::new(Expr::List(Rc::clone(list))),
             Val::Ups(frames) => {
                 // The upvalue collection itself as a value: a constructor

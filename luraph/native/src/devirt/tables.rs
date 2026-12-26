@@ -106,6 +106,10 @@ impl Lifter<'_, '_> {
                 indexed(object, self.as_expr(key)?)
             }
             Val::Nil => unsupported("index nil"),
+            Val::Builtin(_) => {
+                let object = self.as_expr(object)?;
+                indexed(object, self.as_expr(key)?)
+            }
             _ => unsupported(format!("index {}", val_text(object))),
         }
     }

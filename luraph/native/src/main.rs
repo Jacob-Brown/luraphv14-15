@@ -48,6 +48,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "Usage: luraph-deob <file.lua | folder> [...] [-o <output.lua>] [--detect | --no-devirt] [--debug] [--verbose] [--json] [--precheck-key <n>]...";
 
+#[derive(Clone)]
 pub struct Args {
     inputs: Vec<PathBuf>,
     output: Option<PathBuf>,
@@ -595,23 +596,70 @@ fn main_impl() -> Result<u8> {
         );
     }
     let root = project_root()?;
-    let mut harness = None;
-    let mut succeeded = 0;
     let several = inputs.len() > 1;
-    for input in &inputs {
-        progress!("\n[*] processing {}", input.display());
-        let name = input.file_name().unwrap_or_default().to_string_lossy();
-        if several && !ui::verbose() {
-            eprintln!("{}", ui::paint(&name, ui::GRAY));
-        }
-        match process_file(input, &args, &root, &mut harness) {
-            Ok(()) => succeeded += 1,
-            Err(error) => {
-                ui::event(serde_json::json!({"event": "error", "message": format!("{error:#}")}));
-                ui::error(&format!("Failed on {name}: {error:#}"));
+    // Files are independent (each writes into its own output/ folder), so
+    // a batch runs on several threads: capture is subprocess- and
+    // CPU-bound, and the copy budget that a raised retry tweaks is
+    // per-thread for exactly this reason. One file keeps the plain path.
+    let jobs: usize = env::var("DEOB_JOBS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, usize::from)
+        })
+        .clamp(1, 4);
+    let succeeded = if several && jobs > 1 {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let done = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..jobs {
+                let (next, done, inputs, args, root) = (&next, &done, &inputs, &args, &root);
+                scope.spawn(|| {
+                    let mut harness = None;
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(input) = inputs.get(index) else {
+                            break;
+                        };
+                        let name = input.file_name().unwrap_or_default().to_string_lossy();
+                        progress!("\n[*] processing {}", input.display());
+                        if !ui::verbose() {
+                            eprintln!("{}", ui::paint(&name, ui::GRAY));
+                        }
+                        match process_file(input, args, root, &mut harness) {
+                            Ok(()) => {
+                                done.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(error) => {
+                                ui::event(serde_json::json!({"event": "error", "message": format!("{error:#}")}));
+                                ui::error(&format!("Failed on {name}: {error:#}"));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        done.load(Ordering::Relaxed)
+    } else {
+        let mut harness = None;
+        let mut succeeded = 0;
+        for input in &inputs {
+            progress!("\n[*] processing {}", input.display());
+            let name = input.file_name().unwrap_or_default().to_string_lossy();
+            if several && !ui::verbose() {
+                eprintln!("{}", ui::paint(&name, ui::GRAY));
+            }
+            match process_file(input, &args, &root, &mut harness) {
+                Ok(()) => succeeded += 1,
+                Err(error) => {
+                    ui::event(serde_json::json!({"event": "error", "message": format!("{error:#}")}));
+                    ui::error(&format!("Failed on {name}: {error:#}"));
+                }
             }
         }
-    }
+        succeeded
+    };
     progress!(
         "\n[*] done: {succeeded} succeeded, {} failed out of {}",
         inputs.len() - succeeded,
