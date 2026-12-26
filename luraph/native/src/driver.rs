@@ -227,8 +227,11 @@ fn raised_retry(
     harness: &Harness,
     config: &lift::Input<'_>,
     stats: lift::Stats,
+    start: Instant,
 ) -> lift::Stats {
-    if stats.blocks() == 0 || crate::lower::budget_is_tuned() {
+    // A retry lift doubles the time on files whose captures already took
+    // minutes; the first lift's output stands then.
+    if stats.blocks() == 0 || crate::lower::budget_is_tuned() || start.elapsed() > Duration::from_secs(180) {
         return stats;
     }
     let Ok(first) = fs::read(&config.dpath) else {
@@ -625,7 +628,7 @@ pub fn run(
                     },
                 };
                 match lift::run(root, harness, &config) {
-                    Ok(stats) => functions = raised_retry(root, harness, &config, stats),
+                    Ok(stats) => functions = raised_retry(root, harness, &config, stats, start),
                     Err(error) => {
                         progress!("[!] devirtualization failed: {error:#}");
                         let nothing = error.downcast_ref::<Nothing>().copied();

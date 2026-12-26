@@ -108,9 +108,14 @@ fn limit(key: &str, default: u64) -> Duration {
 pub fn run(root: &Path, harness: &Harness, config: &Input<'_>) -> Result<Stats> {
     let ast = executable(root, "luau-ast")?;
     let cancel = AtomicBool::new(false);
+    // Bound one lift by twice the capture timeout (the raised-budget retry
+    // in the driver lifts again, so an unbounded 5 minutes per lift made
+    // some files take over ten minutes overall).
+    let hard = limit("DEOB_CANDIDATE_TIMEOUT_MS", 300_000)
+        .min(Duration::from_secs(config.args.timeout.saturating_mul(2).max(30)));
     let deadline = Deadline {
         start: Instant::now(),
-        hard: limit("DEOB_CANDIDATE_TIMEOUT_MS", 300_000),
+        hard,
         cancel: &cancel,
     };
     let mut checkpoint = None;
