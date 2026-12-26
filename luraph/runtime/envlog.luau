@@ -32,7 +32,7 @@ local R = {
         newproxy = newproxy, print = print, clock = os.clock,
         unpack = table.unpack, insert = table.insert, concat = table.concat,
         remove = table.remove, fmt = string.format, rep = string.rep,
-        gsub = string.gsub, match = string.match, byte = string.byte,
+        gsub = string.gsub, match = string.match, byte = string.byte, char = string.char,
         sub = string.sub, find = string.find, sort = table.sort,
         floor = math.floor, huge = math.huge, max = math.max,
         dinfo = debug.info,
@@ -3512,7 +3512,7 @@ E.loadstring = function(...)
                                 "%0__SPIN.n=__SPIN.n+1;if __SPIN.n>=__SPIN.step then __SPIN.f()end;")
                 end
         end
-        local f, err = R.loadstring(patched or src, chunkname)
+                local f, err = R.loadstring(patched or src, chunkname)
         if not f then return nil, err end
         R.setfenv(f, ENV)
         CHAIN.loading = true
@@ -5632,19 +5632,53 @@ for _, pid in CFG.skip_protos or {} do E.__SKIPP[pid] = true end
 -- or a wait for remote code that is never fetched): the run ends like a
 -- budget abort and keeps the trace so far.
 if CFG.spin then
-        local sw = { n = 0, step = 1048576 }
-        local idle, lastS, lastId = 0, -1, -1
+        local hasChunks = __CHUNKS and R.next(__CHUNKS) ~= nil
+        -- reruns execute a known VM chunk, whose dispatch steps are fat:
+        -- check in sooner (the idle abort below still counts total steps)
+        local sw = { n = 0, step = hasChunks and 65536 or 1048576 }
+        local idle, idleSteps, lastS, lastId, lastT = 0, 0, -1, -1, START
+        local swDumpedPa = -1
+        -- The run is about to be aborted, but a VM dispatch loop may swallow
+        -- the abort (its pcall) and spin on until the driver's wall-clock
+        -- kill, which would lose the proto dump entirely. Dump the protos
+        -- now, while they can still be printed (the padding flushes the
+        -- pipe); the driver salvages this dump from a stopped run.
+        local function dumpNow()
+                if not (CFG.devirt and E.__PA and CHAIN.dumpProtos) then return end
+                -- a dump taken before any proto existed (the loader phase)
+                -- must not block the real one: dump again once protos appear
+                if E.__PA.n <= swDumpedPa then return end
+                swDumpedPa = E.__PA.n
+                local ok, js = R.pcall(CHAIN.dumpProtos)
+                if ok and js then
+                        R.print(MARK .. "PROTOS " .. js)
+                        local fs = CHAIN.forceStats
+                        if fs then
+                                R.print(R.fmt("%sFORCE calls=%d decoded=%d in %.1fs, %d buffer patches", MARK, fs.calls, fs.got, R.clock() - fs.t0, fs.bufs or 0))
+                        end
+                        R.print(R.rep(" ", 16384))
+                end
+        end
         sw.f = function()
                 sw.n = 0
+                if not hasChunks then hasChunks = __CHUNKS and R.next(__CHUNKS) ~= nil end
+                -- A dispatch step can do the work of many plain loop iterations
+                -- (nested state machines): if calls arrive sparsely, check in
+                -- more often. The idle abort below still counts total steps,
+                -- so a long pure-computation loop (decryption) is not cut sooner.
+                local now = R.clock()
+                -- ...but only on reruns (the driver supplied chunks): a loader's
+                -- decryption is also pure computation with frozen statements,
+                -- and checking in oftener there would abort it mid-decrypt.
+                if now - lastT > 0.25 and sw.step > 4096 and hasChunks then
+                        sw.step = R.max(4096, sw.step // 2)
+                end
+                lastT = now
                 -- VM steps are progress for harness.run_once's stall check (this
                 -- watchdog decides when they stop being progress)
                 if CFG.heartbeat and R.clock() - (CFG._hb or START) > CFG.heartbeat then
                         CFG._hb = R.clock()
                         R.print(MARK .. "HB\n" .. R.rep(" ", 16384))
-                end
-                if stmtCount ~= lastS or nextId ~= lastId then
-                        idle, lastS, lastId = 0, stmtCount, nextId
-                        return
                 end
                 if CHAIN.decodeUntil then
                         -- a requested constant is being decoded (dumpProtos): time limit only
@@ -5654,9 +5688,28 @@ if CFG.spin then
                         end
                         return
                 end
+                -- A dispatch loop that emits no statements never reaches emit's
+                -- checkBudget, and one whose steps are too slow to reach the
+                -- idle limit never aborts here either: enforce the same time
+                -- budget emit does, so the run ends as a budget abort (keeping
+                -- its trace and proto dump) instead of a wall-clock kill.
+                if not CHAIN.unlimited and R.clock() - START > TIME_BUDGET then
+                        ABORT_REASON = ABORT_REASON or "time budget exhausted"
+                        dumpNow()
+                        -- via checkBudget: a VM pcall may swallow the error, and
+                        -- its abortHits path then yields out of the thread
+                        checkBudget()
+                end
+                if stmtCount ~= lastS or nextId ~= lastId then
+                        idle, idleSteps, lastS, lastId = 0, 0, stmtCount, nextId
+                        return
+                end
                 idle += 1
-                if idle >= CFG.spin then
+                idleSteps += sw.step
+                if idleSteps >= 1048576 then dumpNow() end
+                if idleSteps >= CFG.spin * 1048576 then
                         ABORT_REASON = ABORT_REASON or "endless loop in the script's own code (no environment access)"
+                        dumpNow()
                         checkBudget()
                 end
         end
@@ -5701,7 +5754,10 @@ if E.__PA then
                 end
                 return nested[w]
         end
+        CHAIN.niCount = 0
         R.setmetatable(E.__PA, { __newindex = function(t, proto, v)
+                CHAIN.niCount += 1
+                if CHAIN.niCount <= 3 or CHAIN.niCount % 1000 == 0 then R.print("NI " .. CHAIN.niCount .. " t=" .. R.type(proto) .. R.rep(" ", 4096)) end
                 R.rawset(t, proto, v)
                 if R.type(proto) ~= "table" then return end
                 local copy = {}
@@ -5745,6 +5801,7 @@ if E.__PA then
                         end
                 end
                 orig[proto] = copy
+                if CHAIN.niCount <= 3 or CHAIN.niCount % 1000 == 0 then R.print("NIEND " .. CHAIN.niCount .. R.rep(" ", 4096)) end
         end })
         -- Constants decoded after creation belong to the decoded operands the
         -- restore undoes (the scramble garbled the operands, so which values
@@ -5917,9 +5974,17 @@ do
                         end
                 end
                 local ids, queue, fids = {}, {}, {}
+                -- strings and buffers by content/identity, emitted once in the
+                -- "strings"/"buffers" sections and referenced as {"sr":id} /
+                -- {"br":id}: one VM-wide blob shared by hundreds of protos must
+                -- not be hex-encoded (and shipped) hundreds of times. Live
+                -- sessions keep the inline form (their answers are partial).
+                local sids, bids, strList, bufList = {}, {}, {}, {}
                 local nfid = 0
+                local hexLut = {}
+                for i = 0, 255 do hexLut[R.char(i)] = R.fmt("%02x", i) end
                 local function hex(s)
-                        return (R.gsub(s, ".", function(c) return R.fmt("%02x", R.byte(c)) end))
+                        return (R.gsub(s, ".", hexLut))
                 end
                 local function num(x)
                         if x ~= x then return '{"num":"nan"}' end
@@ -5934,7 +5999,11 @@ do
                         if v == nil then return "null"
                         elseif t == "boolean" then return v and "true" or "false"
                         elseif t == "number" then return num(v)
-                        elseif t == "string" then return '{"s":"' .. hex(v) .. '"}'
+                        elseif t == "string" then
+                                if CFG.serve then return '{"s":"' .. hex(v) .. '"}' end
+                                local id = sids[v]
+                                if not id then id = #strList + 1; sids[v] = id; strList[id] = v end
+                                return '{"sr":' .. id .. '}'
                         elseif t == "function" then
                                 if fname[v] then return '{"f":"' .. fname[v] .. '"}' end
                                 if not fids[v] then nfid += 1; fids[v] = nfid end
@@ -5960,7 +6029,10 @@ do
                                 end
                                 return '{"t":' .. ids[v] .. "}"
                         elseif R.typeof(v) == "buffer" then
-                                return '{"b":"' .. hex(buffer.tostring(v)) .. '"}'
+                                if CFG.serve then return '{"b":"' .. hex(buffer.tostring(v)) .. '"}' end
+                                local id = bids[v]
+                                if not id then id = #bufList + 1; bids[v] = id; bufList[id] = buffer.tostring(v) end
+                                return '{"br":' .. id .. '}'
                         elseif t == "vector" then
                                 return '{"vec":[' .. num(v.x) .. "," .. num(v.y) .. "," .. num(v.z) .. "]}"
                         end
@@ -5988,11 +6060,15 @@ do
                         end
                 end
                 local byseq = {}
+                local dbgTotal, dbgSeq = 0, 0
                 for proto, cap in R.next, PA do
+                        dbgTotal += 1
                         if R.type(cap) == "table" and cap.__seq then
+                                dbgSeq += 1
                                 byseq[cap.__seq] = R.setmetatable({ self = proto }, { __index = cap })
                         end
                 end
+                R.print("DUMPSTAT n=" .. R.tostring(PA.n) .. " total=" .. dbgTotal .. " seq=" .. dbgSeq .. " el=" .. (R.clock() - START) .. R.rep(" ", 4096))
                 -- Decoding on request runs Luraph's own code, which decrypts shared VM
                 -- state in place as a side effect (string offsets, bytes). Snapshot
                 -- everything reachable from the protos now and restore it before the
@@ -6371,9 +6447,11 @@ do
                 local tabs = {}
                 local i = 1
                 while i <= #queue do
+                        if i % 200 == 0 then R.print("TQ " .. i .. " q=" .. #queue .. " el=" .. (R.clock() - START) .. R.rep(" ", 4096)) end
                         tabs[i] = tableJson(i, queue[i], forced)
                         i += 1
                 end
+                R.print("QEND n=" .. i .. " el=" .. (R.clock() - START) .. R.rep(" ", 4096))
                 local pidmap = {}
                 for proto, pid in R.next, E.__PID do
                         if R.type(proto) == "table" and ids[proto] then R.insert(pidmap, '"' .. ids[proto] .. '":' .. pid) end
@@ -6474,8 +6552,11 @@ do
                                         .. R.concat(parts, ",") .. '},"new_protos":{' .. R.concat(newProtos, ",") .. "}}"
                         end
                 end
+                local strParts, bufParts = {}, {}
+                for i, v in R.ipairs(strList) do strParts[i] = '"' .. hex(v) .. '"' end
+                for i, v in R.ipairs(bufList) do bufParts[i] = '"' .. hex(v) .. '"' end
                 return '{"root_callee":' .. R.tostring(CHAIN.seen and CHAIN.seen[CHAIN.rootCallee] == "ok" and CHAIN.rootCallee or "null") .. ',"overrides":[' .. R.concat(overs, ",") .. '],"protos":{' .. R.concat(protos, ",") .. '},"tables":{' .. R.concat(tabs, ",") ..
-                        '},"pid_of_table":{' .. R.concat(pidmap, ",") .. '},"proto_arg1":{' .. R.concat(parg1, ",") .. '},"proto_upvalues":{' .. R.concat(ups, ",") .. "}}"
+                        '},"pid_of_table":{' .. R.concat(pidmap, ",") .. '},"proto_arg1":{' .. R.concat(parg1, ",") .. '},"proto_upvalues":{' .. R.concat(ups, ",") .. '},"strings":[' .. R.concat(strParts, ",") .. '],"buffers":[' .. R.concat(bufParts, ",") .. "]}"
         end
 end
 function noteTrigger()

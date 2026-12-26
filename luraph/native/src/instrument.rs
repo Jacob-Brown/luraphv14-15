@@ -481,6 +481,9 @@ fn upvalue_hook(curry: &Curry<'_>) -> String {
 }
 
 fn argument_hook(proto: &str, v14: bool) -> String {
+    if std::env::var_os("DEOB_NO_ENTRYHOOKS").is_some() {
+        return String::new();
+    }
     let key = format!("({proto} or __PID)");
     let arg1 = if v14 {
         String::new()
@@ -508,6 +511,9 @@ fn closure_hook(
     names: BTreeSet<&str>,
     kind: CaptureKind<'_>,
 ) -> String {
+    if std::env::var_os("DEOB_NO_MAKERHOOKS").is_some() {
+        return String::new();
+    }
     let bindings = names
         .into_iter()
         .map(|nm| format!("__PA[{proto}].{nm}={nm};"))
@@ -519,8 +525,11 @@ fn closure_hook(
             .enumerate()
             .map(|(i, nm)| format!("__PA[{proto}].__venv{}={nm};", i + 1))
             .collect::<String>();
+        // Guarded: some factory branches reach this point with no closure
+        // or no proto (both nil), and indexing __PF/__PA with nil raises —
+        // the VM catches that and retries forever, so no proto is recorded.
         format!(
-            " __PF[{closure}]={proto} if __PA and not __PA[{proto}] then __PA[{proto}]={{}};__PA.n=__PA.n+1;__PA[{proto}].__seq=__PA.n;__PA[{proto}].__maker=\"{chunk}@{line},{col}\";__PK[{proto}]={closure};{bindings}{externals} end "
+            " if {closure}~=nil and {proto}~=nil then __PF[{closure}]={proto} end if __PA and {closure}~=nil and {proto}~=nil and not __PA[{proto}] then __PA[{proto}]={{}};__PA.n=__PA.n+1;__PA[{proto}].__seq=__PA.n;__PA[{proto}].__maker=\"{chunk}@{line},{col}\";__PK[{proto}]={closure};{bindings}{externals} end "
         )
     } else {
         let (key, limit, trailing) = if matches!(kind, CaptureKind::Dispatch) {
@@ -529,7 +538,7 @@ fn closure_hook(
             (Cow::Borrowed(proto), 8192, "")
         };
         format!(
-            " __PF[{closure}]={key} if __PA and __PA.n<{limit} and {proto}~=nil and not __PA[{proto}] then __PA[{proto}]={{}};__PA.n=__PA.n+1;__PA[{proto}].__seq=__PA.n;__PA[{proto}].__maker=\"{chunk}@{line},{col}\";__PK[{key}]={closure};{bindings} end {trailing}"
+            " if {closure}~=nil then __PF[{closure}]={key} end if __PA and __PA.n<{limit} and {closure}~=nil and {proto}~=nil and not __PA[{proto}] then __PA[{proto}]={{}};__PA.n=__PA.n+1;__PA[{proto}].__seq=__PA.n;__PA[{proto}].__maker=\"{chunk}@{line},{col}\";__PK[{key}]={closure};{bindings} end {trailing}"
         )
     }
 }

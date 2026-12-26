@@ -19,10 +19,15 @@ enum Raw<'a> {
     Bool(bool),
     Num(f64),
     Str(&'a str),
+    /// A string of the dump's "strings" section, by 1-based index: emitted
+    /// once there and referenced everywhere it is shared.
+    StrRef(u32),
     Table(i64),
     Builtin(&'a str),
     Native(i64, Option<i64>, Option<Made<'a>>),
     Buf(&'a str),
+    /// A buffer of the dump's "buffers" section, by 1-based index.
+    BufRef(u32),
     Global(&'a str),
     Vector([f64; 3]),
     Opaque(&'a str, &'a str),
@@ -73,6 +78,7 @@ impl<'de> Visitor<'de> for RawVisitor {
         while let Some(key) = map.next_key::<&str>()? {
             match key {
                 "s" => value = Some(Raw::Str(map.next_value()?)),
+                "sr" => value = Some(Raw::StrRef(map.next_value()?)),
                 "t" => value = Some(Raw::Table(map.next_value()?)),
                 "f" => value = Some(Raw::Builtin(map.next_value()?)),
                 "lf" => value = Some(Raw::Native(map.next_value()?, None, None)),
@@ -97,6 +103,7 @@ impl<'de> Visitor<'de> for RawVisitor {
                     }));
                 }
                 "b" => value = Some(Raw::Buf(map.next_value()?)),
+                "br" => value = Some(Raw::BufRef(map.next_value()?)),
                 "g" => value = Some(Raw::Global(map.next_value()?)),
                 "vec" => {
                     let parts: Vec<Raw<'_>> = map.next_value()?;
@@ -167,6 +174,12 @@ struct RawDump<'a> {
     proto_arg1: Option<IndexMap<&'a str, Raw<'a>>>,
     #[serde(borrow, default)]
     proto_upvalues: RawCaptures<'a>,
+    /// Hex strings shared by the dump, referenced as {"sr":id} (1-based).
+    #[serde(borrow, default)]
+    strings: Vec<&'a str>,
+    /// Hex buffers shared by the dump, referenced as {"br":id} (1-based).
+    #[serde(borrow, default)]
+    buffers: Vec<&'a str>,
     #[serde(default)]
     root_callee: serde_json::Value,
     #[serde(default)]
@@ -353,6 +366,10 @@ pub struct Dump<'f> {
     lazy: RefCell<Set<i64>>,
     decoders: RefCell<Map<i64, Decoder>>,
     pub constants: RefCell<IndexMap<String, Val>>,
+    /// The dump's shared strings and buffers, referenced as {"sr":id} and
+    /// {"br":id} (1-based): decoded once, shared by every capture using them.
+    strings: Vec<Bytes>,
+    buffers: Vec<Rc<Buf>>,
     late: RefCell<Map<(i64, Key), Val>>,
     by_operand: RefCell<HashMap<(Decoder, String), Option<Val>>>,
     labels: HashMap<i64, String>,
@@ -462,6 +479,8 @@ impl<'f> Dump<'f> {
                 .collect(),
             root: (!raw.root_callee.is_null()).then(|| label(&raw.root_callee)),
             candidates: raw.root_candidates.iter().flatten().map(label).collect(),
+            strings: raw.strings.iter().map(|hex| unhex(hex).into()).collect(),
+            buffers: raw.buffers.iter().map(|hex| Buf::new(unhex(hex))).collect(),
             captures: RefCell::default(),
             traced: 0,
             by_proto: RefCell::default(),
@@ -517,6 +536,12 @@ impl<'f> Dump<'f> {
             Raw::Bool(value) => Val::Bool(*value),
             Raw::Num(value) => Val::Num(*value),
             Raw::Str(hex) => Val::Str(unhex(hex).into()),
+            Raw::StrRef(id) => Val::Str(
+                self.strings
+                    .get(*id as usize - 1)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
             Raw::Table(id) => Val::Table(self.make_table(*id)),
             Raw::Builtin(name) => Val::Builtin((*name).into()),
             Raw::Native(id, proto, made) => {
@@ -540,6 +565,12 @@ impl<'f> Dump<'f> {
                 Val::Native(Rc::clone(native))
             }
             Raw::Buf(hex) => Val::Buf(Buf::new(unhex(hex))),
+            Raw::BufRef(id) => Val::Buf(
+                self.buffers
+                    .get(*id as usize - 1)
+                    .cloned()
+                    .unwrap_or_else(|| Buf::new(Vec::new())),
+            ),
             Raw::Global("ENV") => Val::Env,
             Raw::Global(name) => Val::Builtin((*name).into()),
             Raw::Vector(parts) => Val::expr(Expr::Vector(*parts)),

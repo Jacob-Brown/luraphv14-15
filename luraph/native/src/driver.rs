@@ -368,7 +368,10 @@ pub fn run(
         ("full_capture".to_owned(), full_capture.into()),
         ("call_log".to_owned(), full_capture.into()),
         ("call_log_full".to_owned(), full_capture.into()),
-        ("spin".to_owned(), 24.into()),
+        // Idle steps before the watchdog aborts a run: 24M steps of a fat
+        // dispatch loop took seconds to burn through per run, and the dump
+        // (plus the watchdog's own salvaged dump) is complete long before.
+        ("spin".to_owned(), 6.into()),
     ]));
     if let Some(prelude) = prelude {
         base_cfg.insert("prelude".to_owned(), prelude.into());
@@ -435,7 +438,12 @@ pub fn run(
             };
             chunk_paths.push(file);
             let mut hooked = instrument::spin(hooked, job.plugin);
-            if counts_all {
+            // A VM chunk's dispatch loop head is often not one `spin`
+            // recognizes (state-machine `repeat if ...` loops; `spin` may
+            // arm an unrelated loop and miss the dispatch): arm every loop
+            // of chunks right away, or the chunk spins unwatched until the
+            // wall-clock kill and its proto dump is lost.
+            if std::env::var_os("DEOB_NO_SPINALL").is_none() {
                 hooked = instrument::spin_all(&hooked);
             }
             chunks.push((key, hooked));
@@ -448,14 +456,25 @@ pub fn run(
         }
         if let Some(reason) = cut {
             progress!("[!] run {attempt} did not end: {reason}");
+            // The spin watchdog dumped its protos before the abort was
+            // swallowed and the run spun on to the wall-clock kill: that
+            // dump is liftable, and re-running would only spend another
+            // wall-clock on the same loop.
+            if devirt && added == 0 && capture.dumped_protos() {
+                progress!("[*] keeping the protos dumped before the run was stopped");
+                final_capture = Some(capture);
+                break;
+            }
             if !is_last && (added > 0 || !counts_all) {
                 if !counts_all {
                     // The loop is none of the VM's.
                     progress!("[*] watching all loops of the script");
                     counts_all = true;
-                    patched = instrument::spin_all(&patched);
-                    for (_, chunk) in &mut chunks {
-                        *chunk = instrument::spin_all(chunk);
+                    if std::env::var_os("DEOB_NO_SPINALL").is_none() {
+                        patched = instrument::spin_all(&patched);
+                        for (_, chunk) in &mut chunks {
+                            *chunk = instrument::spin_all(chunk);
+                        }
                     }
                     base_cfg.insert("spin".to_owned(), 64.into());
                 }

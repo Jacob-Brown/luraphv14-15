@@ -565,16 +565,28 @@ pub struct Trace {
 }
 
 /// The records of the chunks that a run loaded: it prints them at once.
+/// A run stopped by the spin watchdog may also have dumped its protos on
+/// the way out (see envlog's `dumpNow`); those lines are kept too, so the
+/// driver can lift from a run that never got to print its trace.
 fn chunk_records(output: &str, prefix: &str) -> String {
-    let mark = format!("{prefix}CHUNK");
-    let lines = output.split_inclusive('\n');
-    lines.filter(|line| line.starts_with(&mark)).collect()
+    let marks = [
+        format!("{prefix}CHUNK"),
+        format!("{prefix}PROTOS"),
+        format!("{prefix}FORCE"),
+        format!("{prefix}UNSCRAMBLED"),
+    ];
+    output
+        .split_inclusive('\n')
+        .filter(|line| marks.iter().any(|mark| line.starts_with(mark)))
+        .collect()
 }
 
 impl Trace {
     pub fn take_line(&mut self, name: &str) -> Option<String> {
         let mark = format!("{}{name} ", self.prefix);
-        let start = self.body.find(&mark)?;
+        // The last one: a run that dumped its protos early (spin watchdog)
+        // and again at its end should be lifted from the fuller dump.
+        let start = self.body.rfind(&mark)?;
         let expected = start + mark.len();
         let end = expected + self.body[expected..].find('\n')?;
         let result = self.body[expected..end].to_owned();
@@ -594,6 +606,17 @@ impl Trace {
             _ => return None,
         };
         Some((depth, loaded))
+    }
+
+    /// Whether the spin watchdog dumped any protos before this run was
+    /// stopped (the dump is in the retained lines of the body). An empty
+    /// dump (taken before the VM was even constructed) does not count:
+    /// every serialized proto carries a `"self":` field.
+    pub fn dumped_protos(&self) -> bool {
+        let mark = format!("{}PROTOS ", self.prefix);
+        self.body
+            .split_once(&mark)
+            .is_some_and(|(_, rest)| rest.contains("\"self\":"))
     }
 
     pub fn trigger(&self) -> Option<u64> {
