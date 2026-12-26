@@ -443,9 +443,7 @@ pub fn run(
             // arm an unrelated loop and miss the dispatch): arm every loop
             // of chunks right away, or the chunk spins unwatched until the
             // wall-clock kill and its proto dump is lost.
-            if std::env::var_os("DEOB_NO_SPINALL").is_none() {
-                hooked = instrument::spin_all(&hooked);
-            }
+            hooked = instrument::spin_all(&hooked);
             chunks.push((key, hooked));
             added += 1;
         }
@@ -460,7 +458,10 @@ pub fn run(
             // swallowed and the run spun on to the wall-clock kill: that
             // dump is liftable, and re-running would only spend another
             // wall-clock on the same loop.
-            if devirt && added == 0 && capture.dumped_protos() {
+            // A first salvage dump can be partial (taken mid-construction):
+            // only trust it once the spin=64 retry also stopped early, or
+            // when no retry time remains.
+            if devirt && added == 0 && capture.dumped_protos() && (counts_all || is_last) {
                 progress!("[*] keeping the protos dumped before the run was stopped");
                 final_capture = Some(capture);
                 break;
@@ -470,17 +471,19 @@ pub fn run(
                     // The loop is none of the VM's.
                     progress!("[*] watching all loops of the script");
                     counts_all = true;
-                    if std::env::var_os("DEOB_NO_SPINALL").is_none() {
-                        patched = instrument::spin_all(&patched);
-                        for (_, chunk) in &mut chunks {
-                            *chunk = instrument::spin_all(chunk);
-                        }
+                    patched = instrument::spin_all(&patched);
+                    for (_, chunk) in &mut chunks {
+                        *chunk = instrument::spin_all(chunk);
                     }
                     base_cfg.insert("spin".to_owned(), 64.into());
                 }
                 continue;
             }
             if trapped.is_none() && final_capture.is_none() {
+                if devirt && capture.dumped_protos() {
+                    final_capture = Some(capture);
+                    break;
+                }
                 bail!("{reason}");
             }
             progress!("[*] keeping the run before it");

@@ -418,6 +418,19 @@ impl Harness {
                     cut: Some(reason),
                 });
             }
+            // The watchdog dumped its protos and stopped the process itself
+            // (the abort was swallowed, so it would spin to the wall-clock
+            // otherwise): the dump is in the retained records.
+            let dumped = chunks
+                .split_once(&format!("{prefix}PROTOS "))
+                .is_some_and(|(_, rest)| rest.contains("\"self\":"));
+            if dumped {
+                return Ok(Trace {
+                    prefix,
+                    body: chunks,
+                    cut: Some("stopped after dumping its protos".to_owned()),
+                });
+            }
             if stderr.contains("not enough memory") {
                 bail!(
                     "the script needs more than {} MB of memory",

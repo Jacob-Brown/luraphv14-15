@@ -215,16 +215,26 @@ fn is_complete(first: &str, live: &str) -> Result<bool> {
     let first: Value = serde_json::from_str(first)?;
     let live: Value = serde_json::from_str(live)?;
     let functions = |capture: &Value| capture["protos"].as_object().map(Map::len);
+    // a string value, inline ({"s":hex}) or as a shared-section reference
+    // ({"sr":id} into the dump's "strings")
+    let text = |capture: &Value, node: &Value| -> Option<String> {
+        if let Some(s) = node["s"].as_str() {
+            return Some(s.to_owned());
+        }
+        let id = node["sr"].as_u64()?;
+        capture["strings"]
+            .as_array()
+            .and_then(|strings| strings.get((id - 1) as usize))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
     let root = |capture: &Value| {
         let id = match &capture["root_callee"] {
             Value::String(id) => id.clone(),
             id => id.to_string(),
         };
         let proto = &capture["protos"][&id];
-        (
-            proto["__seq"].as_u64(),
-            proto["__maker"]["s"].as_str().map(str::to_owned),
-        )
+        (proto["__seq"].as_u64(), text(capture, &proto["__maker"]))
     };
     Ok(
         functions(&live).context("no prototypes")? >= functions(&first).unwrap_or_default()

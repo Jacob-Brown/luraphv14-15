@@ -481,9 +481,6 @@ fn upvalue_hook(curry: &Curry<'_>) -> String {
 }
 
 fn argument_hook(proto: &str, v14: bool) -> String {
-    if std::env::var_os("DEOB_NO_ENTRYHOOKS").is_some() {
-        return String::new();
-    }
     let key = format!("({proto} or __PID)");
     let arg1 = if v14 {
         String::new()
@@ -511,9 +508,6 @@ fn closure_hook(
     names: BTreeSet<&str>,
     kind: CaptureKind<'_>,
 ) -> String {
-    if std::env::var_os("DEOB_NO_MAKERHOOKS").is_some() {
-        return String::new();
-    }
     let bindings = names
         .into_iter()
         .map(|nm| format!("__PA[{proto}].{nm}={nm};"))

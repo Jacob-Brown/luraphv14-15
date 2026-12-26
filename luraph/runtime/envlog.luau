@@ -29,7 +29,7 @@ local R = {
         setmetatable = setmetatable, getmetatable = getmetatable,
         pcall = pcall, xpcall = xpcall, error = error,
         getfenv = __RAW.getfenv, setfenv = __RAW.setfenv, loadstring = __RAW.loadstring,
-        newproxy = newproxy, print = print, clock = os.clock,
+        newproxy = newproxy, print = print, clock = os.clock, exit = os.exit,
         unpack = table.unpack, insert = table.insert, concat = table.concat,
         remove = table.remove, fmt = string.format, rep = string.rep,
         gsub = string.gsub, match = string.match, byte = string.byte, char = string.char,
@@ -5637,13 +5637,14 @@ if CFG.spin then
         -- check in sooner (the idle abort below still counts total steps)
         local sw = { n = 0, step = hasChunks and 65536 or 1048576 }
         local idle, idleSteps, lastS, lastId, lastT = 0, 0, -1, -1, START
+        local lastPa = -1
         local swDumpedPa = -1
         -- The run is about to be aborted, but a VM dispatch loop may swallow
         -- the abort (its pcall) and spin on until the driver's wall-clock
         -- kill, which would lose the proto dump entirely. Dump the protos
         -- now, while they can still be printed (the padding flushes the
         -- pipe); the driver salvages this dump from a stopped run.
-        local function dumpNow()
+        local function dumpNow(arm)
                 if not (CFG.devirt and E.__PA and CHAIN.dumpProtos) then return end
                 -- a dump taken before any proto existed (the loader phase)
                 -- must not block the real one: dump again once protos appear
@@ -5657,6 +5658,11 @@ if CFG.spin then
                                 R.print(R.fmt("%sFORCE calls=%d decoded=%d in %.1fs, %d buffer patches", MARK, fs.calls, fs.got, R.clock() - fs.t0, fs.bufs or 0))
                         end
                         R.print(R.rep(" ", 16384))
+                        -- armed by an abort branch: if that abort is swallowed
+                        -- and the loop spins on (PA no longer growing), sw.f
+                        -- exits the process shortly after this dump instead
+                        -- of burning the driver's whole wall-clock budget
+                        if arm then CHAIN.dumpedClock = R.clock() end
                 end
         end
         sw.f = function()
@@ -5688,6 +5694,16 @@ if CFG.spin then
                         end
                         return
                 end
+                -- an abort armed a salvage dump below and was swallowed: once
+                -- no new protos have appeared for a moment, the dump is as
+                -- complete as it will get -- stop the process instead of
+                -- spinning to the driver's wall-clock kill (never in a live
+                -- session, which must stay up to answer requests)
+                if CHAIN.dumpedClock and not CFG.serve and E.__PA and E.__PA.n == swDumpedPa
+                        and R.clock() - CHAIN.dumpedClock > 2 then
+                        R.print(R.rep(" ", 16384))
+                        R.exit(0)
+                end
                 -- A dispatch loop that emits no statements never reaches emit's
                 -- checkBudget, and one whose steps are too slow to reach the
                 -- idle limit never aborts here either: enforce the same time
@@ -5695,13 +5711,18 @@ if CFG.spin then
                 -- its trace and proto dump) instead of a wall-clock kill.
                 if not CHAIN.unlimited and R.clock() - START > TIME_BUDGET then
                         ABORT_REASON = ABORT_REASON or "time budget exhausted"
-                        dumpNow()
+                        dumpNow(true)
                         -- via checkBudget: a VM pcall may swallow the error, and
                         -- its abortHits path then yields out of the thread
                         checkBudget()
                 end
-                if stmtCount ~= lastS or nextId ~= lastId then
-                        idle, idleSteps, lastS, lastId = 0, 0, stmtCount, nextId
+                -- protos still being recorded means the VM is still being
+                -- constructed: that is progress even with no environment
+                -- access, and aborting mid-construction would salvage only
+                -- a partial dump
+                local paN = (CFG.devirt and E.__PA and E.__PA.n) or -1
+                if stmtCount ~= lastS or nextId ~= lastId or paN ~= lastPa then
+                        idle, idleSteps, lastS, lastId, lastPa = 0, 0, stmtCount, nextId, paN
                         return
                 end
                 idle += 1
@@ -5709,7 +5730,7 @@ if CFG.spin then
                 if idleSteps >= 1048576 then dumpNow() end
                 if idleSteps >= CFG.spin * 1048576 then
                         ABORT_REASON = ABORT_REASON or "endless loop in the script's own code (no environment access)"
-                        dumpNow()
+                        dumpNow(true)
                         checkBudget()
                 end
         end
@@ -5754,10 +5775,7 @@ if E.__PA then
                 end
                 return nested[w]
         end
-        CHAIN.niCount = 0
         R.setmetatable(E.__PA, { __newindex = function(t, proto, v)
-                CHAIN.niCount += 1
-                if CHAIN.niCount <= 3 or CHAIN.niCount % 1000 == 0 then R.print("NI " .. CHAIN.niCount .. " t=" .. R.type(proto) .. R.rep(" ", 4096)) end
                 R.rawset(t, proto, v)
                 if R.type(proto) ~= "table" then return end
                 local copy = {}
@@ -5801,7 +5819,6 @@ if E.__PA then
                         end
                 end
                 orig[proto] = copy
-                if CHAIN.niCount <= 3 or CHAIN.niCount % 1000 == 0 then R.print("NIEND " .. CHAIN.niCount .. R.rep(" ", 4096)) end
         end })
         -- Constants decoded after creation belong to the decoded operands the
         -- restore undoes (the scramble garbled the operands, so which values
@@ -6060,15 +6077,11 @@ do
                         end
                 end
                 local byseq = {}
-                local dbgTotal, dbgSeq = 0, 0
                 for proto, cap in R.next, PA do
-                        dbgTotal += 1
                         if R.type(cap) == "table" and cap.__seq then
-                                dbgSeq += 1
                                 byseq[cap.__seq] = R.setmetatable({ self = proto }, { __index = cap })
                         end
                 end
-                R.print("DUMPSTAT n=" .. R.tostring(PA.n) .. " total=" .. dbgTotal .. " seq=" .. dbgSeq .. " el=" .. (R.clock() - START) .. R.rep(" ", 4096))
                 -- Decoding on request runs Luraph's own code, which decrypts shared VM
                 -- state in place as a side effect (string offsets, bytes). Snapshot
                 -- everything reachable from the protos now and restore it before the
@@ -6447,11 +6460,9 @@ do
                 local tabs = {}
                 local i = 1
                 while i <= #queue do
-                        if i % 200 == 0 then R.print("TQ " .. i .. " q=" .. #queue .. " el=" .. (R.clock() - START) .. R.rep(" ", 4096)) end
                         tabs[i] = tableJson(i, queue[i], forced)
                         i += 1
                 end
-                R.print("QEND n=" .. i .. " el=" .. (R.clock() - START) .. R.rep(" ", 4096))
                 local pidmap = {}
                 for proto, pid in R.next, E.__PID do
                         if R.type(proto) == "table" and ids[proto] then R.insert(pidmap, '"' .. ids[proto] .. '":' .. pid) end
