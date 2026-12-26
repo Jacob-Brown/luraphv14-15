@@ -64,6 +64,9 @@ impl Lifter<'_, '_> {
             return Ok(*truth != negated);
         }
         if expr.is_missing() {
+            if std::env::var_os("DEOB_CONST_DEBUG").is_some() {
+                eprintln!("[const] truth() on missing expr: {expr:?}");
+            }
             return unsupported("needs a constant that is not decoded yet");
         }
         let taken = self.decide(expr);

@@ -253,7 +253,16 @@ impl Lifter<'_, '_> {
 
     /// A lazy constant that the script had not read yet.
     fn decode_plain(&mut self, table: &Table, key: &Key, operands: Option<&Table>) -> Option<Val> {
-        let path = self.dump.path(table.tid?)?;
+        let debug = std::env::var_os("DEOB_CONST_DEBUG").is_some();
+        let path = match self.dump.path(table.tid?) {
+            Some(path) => path,
+            None => {
+                if debug {
+                    eprintln!("[const] tid={:?} key={key:?}: no path", table.tid);
+                }
+                return None;
+            }
+        };
         let request = match key {
             Key::Int(key) => format!("{path},{key}"),
             Key::Str(text) => {
@@ -271,10 +280,23 @@ impl Lifter<'_, '_> {
         }
         let operand = operands.map_or(Val::Nil, |operands| self.slot(operands, key));
         if key.int().is_some() && !self.can_decode(table, &operand) {
+            if debug {
+                eprintln!(
+                    "[const] {request}: operand {operand:?} cannot decode (tid={:?})",
+                    table.tid
+                );
+            }
             return None;
         }
         let operand = operand.num().map(number_text);
-        self.constant(table, request, operand.as_deref())
+        let value = self.constant(table, request.clone(), operand.as_deref());
+        if debug {
+            eprintln!(
+                "[const] {request}: operand={operand:?} -> {}",
+                value.as_ref().map_or("None".into(), |v| val_text(v))
+            );
+        }
+        value
     }
 
     /// The live session does not know what the walk only tries: it would
@@ -426,10 +448,22 @@ impl Lifter<'_, '_> {
             return unsupported("symbolic key store into a concrete VM table");
         }
         if is_code {
-            if value.is_sym() {
-                self.out.clear();
-                return unsupported("symbolic value store into proto array");
+            if value.is_sym()
+                && std::env::var_os("DEOB_CONST_DEBUG").is_some()
+            {
+                eprintln!(
+                    "[const] symbolic store into proto array tid={:?} id={} key={} value={:?}",
+                    table.tid,
+                    table.id,
+                    val_text(&key),
+                    value
+                );
             }
+            // A symbolic value stored into a proto array goes through the
+            // overlay like any other write: reads of the slot then see the
+            // expression, and only an actual instruction fetch from it
+            // fails. (Some slots are data the VM writes its registers
+            // back into, never fetched as code.)
             self.mutated = true;
         }
         let Some(key) = Key::of(&key)? else {
