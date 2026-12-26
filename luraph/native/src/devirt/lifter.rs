@@ -822,6 +822,11 @@ impl<'p, 'f> Lifter<'p, 'f> {
             };
             return Ok(Val::expr(Expr::Index(table, index)));
         }
+        // A nil index reads as nil: the register file is a table, and a
+        // table read at nil is nil (only the store would raise).
+        if matches!(key, Val::Nil) {
+            return Ok(Val::Nil);
+        }
         let Some(n) = key.as_int() else {
             return unsupported(format!("register index {}", val_text(key)));
         };

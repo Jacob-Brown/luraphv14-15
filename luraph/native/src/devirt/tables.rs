@@ -56,9 +56,14 @@ impl Lifter<'_, '_> {
                     unsupported(format!("corrupt/encrypted upvalue index {index}"))
                 }
                 Some(index) => Ok(Val::Boxed(index)),
+                // a table read at nil is nil (see Lifter::read_register)
+                _ if matches!(key, Val::Nil) => Ok(Val::Nil),
                 None => unsupported(format!("upvalue index {}", val_text(key))),
             },
             Val::Frame(frame) => {
+                if matches!(key, Val::Nil) {
+                    return Ok(Val::Nil);
+                }
                 let Some(reg) = key.as_int() else {
                     return unsupported("symbolic index into a captured frame");
                 };
@@ -67,6 +72,7 @@ impl Lifter<'_, '_> {
             }
             Val::OpenUps => match key.as_int() {
                 Some(reg) => Ok(Val::RegBox(reg)),
+                _ if matches!(key, Val::Nil) => Ok(Val::Nil),
                 None => unsupported(format!("open upvalue index {}", val_text(key))),
             },
             Val::RegBox(reg) if self.model.v14 => {
@@ -89,6 +95,7 @@ impl Lifter<'_, '_> {
                 }
                 match Key::of(key)? {
                     Some(key) => Ok(Val::expr(Expr::BoxPart(*index, key))),
+                    None if matches!(key, Val::Nil) => Ok(Val::Nil),
                     None => unsupported("index an upvalue with nil"),
                 }
             }
