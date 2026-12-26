@@ -43,6 +43,7 @@ fn trace_input<'a>(
     path2d: &'a Value,
     chunks: &'a Chunks,
     path: &'a Path,
+    timeout_secs: u64,
 ) -> TraceInput<'a> {
     TraceInput {
         source,
@@ -50,7 +51,7 @@ fn trace_input<'a>(
         path2d,
         chunks,
         path,
-        timeout: Duration::from_secs(job.args.timeout),
+        timeout: Duration::from_secs(timeout_secs),
         keep: job.args.keep_harness,
     }
 }
@@ -309,7 +310,7 @@ pub fn run(
         progress!("[*] tracing {}...", job.input.display());
         crate::ui::stage("capture", None);
         let mut capture =
-            harness.run(trace_input(job, source, &cfg, &path2d, &Vec::new(), &hpath))?;
+            harness.run(trace_input(job, source, &cfg, &path2d, &Vec::new(), &hpath, args.timeout))?;
         capture.remove_p2d();
         capture.remove_p2d_miss(&path2d_cache);
         capture.take_chunks();
@@ -395,8 +396,16 @@ pub fn run(
         user_config(&mut cfg, job);
         progress!("[*] tracing {} (run {attempt})...", job.input.display());
         crate::ui::stage("capture", Some(i64::from(attempt)));
+        // The first run only discovers chunks: cap it, since a loader that
+        // spins unwatched would otherwise burn the whole timeout before
+        // the spin_all retry. A cut first run keeps what it reported.
+        let run_timeout = if attempt == 1 {
+            args.timeout.min(60)
+        } else {
+            args.timeout
+        };
         let run = harness.attempt(
-            trace_input(job, &patched, &cfg, &path2d, &chunks, &hpath),
+            trace_input(job, &patched, &cfg, &path2d, &chunks, &hpath, run_timeout),
             None,
         );
         let mut capture = match run {
