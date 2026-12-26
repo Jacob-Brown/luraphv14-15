@@ -1,1 +1,91 @@
 # luraphv14-15
+
+A Luraph deobfuscator (the `luraph/` tree) extended from its original
+v15.1/v15.2 support to also fully lift **v14.7, v14.8, v14.9 and v15.0**,
+with exact-version detection, cleaner output, parallel batch processing
+and `LPH_PRECHECK` support.
+
+## Building
+
+Requires a Rust toolchain (edition 2024, so Rust ≥ 1.85) and crates.io
+access, or the vendored registry this repository was built with:
+
+```sh
+cargo build --release --manifest-path luraph/native/Cargo.toml
+```
+
+The binary is `luraph/native/target/release/luraph-deob`. It finds its
+runtime (`runtime/envlog.luau`, the bundled `luau`/`luau-ast`
+executables) relative to the repository checkout; set `DEOB_ROOT` to the
+`luraph/` directory when running from elsewhere.
+
+## Usage
+
+```sh
+luraph-deob <file.lua | folder> [...] [-o <output.lua>]
+            [--detect] [--debug] [--verbose] [--json] [--no-devirt]
+            [--precheck-key <n>]...
+```
+
+- Output goes to `<input dir>/output/<name>.lua` (or `-o` for one file).
+  Batches of several files are processed in parallel (`DEOB_JOBS` caps
+  the worker count; default is the CPU count, max 4).
+- `--detect` prints each file's plugin, confidence, exact version
+  (v14.7…v15.2) and loader shape. Detection is by loader shape first
+  (wrapper / `return({...}):entry()` / `setmetatable({...}):entry()`),
+  with the header version breaking ties; `--plugin luraph_v14.9` style
+  spellings also work.
+- Useful tuning knobs are environment variables, notably
+  `DEOB_SPLIT_LIMIT` (copy budget for unstructuring), `DEOB_JOBS`,
+  `DEOB_PRECHECK_DEBUG` and `DEOB_DUMP_HOOKED` (path to dump the
+  instrumented source).
+
+## Supported input
+
+- **Luraph v14.7–v14.9**, both loader shapes: the classic loadstring
+  wrapper and the `return({...}):entry()` VM object. The v14 lifter now
+  handles symbolic-bound loops, symbolic register indexing, open
+  upvalue boxes and the other shapes these versions emit; blocks that
+  still cannot be lifted are marked `error("devirt: ...")` in place
+  instead of failing the whole function.
+- **Luraph v15.0–v15.2** (setmetatable VM objects and the v15.0 wrapper),
+  unchanged from the original tool's behaviour on v15.1/v15.2.
+- `LPH_PRECHECK` (below).
+- Luarmor is detected but not lifted.
+
+Known limitation: a small subset of v14.7 (59 of 1123 samples) plus a
+few later files are written in a **Lua 5.4 dialect** (`goto`, bitwise
+operators, hex-float literals) rather than Luau. The bundled Luau
+parser cannot read them; they fall back to a run trace with a note
+instead of a lifted program. Supporting them needs a Lua 5.4 engine
+and a port of the capture harness.
+
+## LPH_PRECHECK
+
+`LPH_PRECHECK(check, expectedKey)` makes the loader decrypt the main
+payload with `check()`'s result; the sandbox's answer is wrong, so a
+precheck script otherwise decrypts to garbage. The deobfuscator:
+
+1. finds the inlined check function in the loader (a parameterless
+   function in the VM table, or a plain local function, that reads the
+   environment and is called from the entry on the way to the payload),
+2. recovers `expectedKey` from a comparison against its result in the
+   loader when one is written there (scalar or per-element table), and
+   otherwise takes keys from `--precheck-key <n>` (repeatable),
+   `DEOB_PRECHECK_KEYS`, or a `precheck_keys` array in `--cfg-json`,
+3. patches the check to return the expected key, so the payload
+   decrypts in the sandbox exactly as it would on a passing machine.
+
+When a check is found but no key can be recovered, the failure message
+says so and points at `--precheck-key`. Set `DEOB_PRECHECK_DEBUG=1` to
+see candidates and decisions. (Supplying the environment values the
+check wants — e.g. the right `game.PlaceId` — through `--cfg-json`
+works too, and needs no patch.)
+
+## Output junk
+
+Debug artifacts (`--debug`) now exclude the loader chunk sources
+themselves from `.strings.txt`. Lifted output still contains clearly
+marked placeholders where lifting stopped: `error("devirt: ...")` for
+unlifted blocks and `luraph_runtimeN(...)` stubs for the VM object's
+own decryptor helpers that no captured table entry names.
