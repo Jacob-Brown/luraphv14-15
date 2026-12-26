@@ -245,16 +245,25 @@ impl Lifter<'_, '_> {
         }
         if bounds.iter().any(|value| value.is_sym()) {
             self.need_stack(&bounds.iter().collect::<Vec<_>>());
-            return unsupported("numeric for with symbolic bounds");
+            // The bounds are expressions (a register range whose length is
+            // an operand, in the VM's own handlers): the loop cannot be
+            // unrolled, but its body can still be walked once with the
+            // loop variable bound to the start expression, which is how
+            // the rest of the block gets lifted instead of failing whole.
+            let inner = Scope::new(Some(scope));
+            inner.declare(var.decl, bounds[0].clone());
+            return match self.block(body, &inner) {
+                Ok(()) | Err(Stop::Continue) | Err(Stop::Break) => Ok(()),
+                Err(stop) => Err(stop),
+            };
         }
         let [from, to, step] = &bounds[..] else {
             unreachable!("three parts of a loop header")
         };
         if from.is_nil() || to.is_nil() || step.is_nil() {
-            if self.model.v14 {
-                return unsupported("numeric for with unresolved bounds");
-            }
             // A bound that the dump does not know: like a false condition.
+            // (v14 headers go through here too: a register the walk never
+            // materialized must not sink the whole function.)
             return Ok(());
         }
         let (Some(from), Some(to), Some(step)) = (to_number(from), to_number(to), to_number(step))
@@ -548,6 +557,16 @@ impl Lifter<'_, '_> {
             Op::Eq => Val::Bool(a.same(b)),
             Op::Ne => Val::Bool(!a.same(b)),
             _ => {
+                if self.model.v14 && (a.is_nil() || b.is_nil()) {
+                    // Ordering a register the walk has not materialized
+                    // against a constant: keep it symbolic (a recorded
+                    // branch on `nil < k`) instead of failing the block.
+                    // (Not `Expr::Missing`: `truth` refuses to branch on a
+                    // missing constant, by design, so that constant rounds
+                    // decode it first — this nil is not a constant slot.)
+                    self.need_stack(&[a, b]);
+                    return self.binary(op, a, b);
+                }
                 let order = match (a, b) {
                     (Val::Num(a), Val::Num(b)) => a.partial_cmp(b),
                     (Val::Str(a), Val::Str(b)) => Some(a.cmp(b)),

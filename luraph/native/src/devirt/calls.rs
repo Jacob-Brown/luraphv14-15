@@ -263,8 +263,16 @@ impl Lifter<'_, '_> {
                 .map(|()| result);
         };
         let count = to - from + 1;
-        if !(0..=4096).contains(&count) {
-            return unsupported(format!("table.move count out of range: {count}"));
+        if count < 0 {
+            // `table.move` with the end before the start copies nothing
+            // (the positions came from registers the walk resolved to
+            // values whose difference is negative; Luau itself no-ops).
+            return Ok(result);
+        }
+        if count > 4096 {
+            return self
+                .move_open(&source, from, &Val::int(to), at, &target, deferred)
+                .map(|()| result);
         }
         for index in 0..count {
             let value = match &source {

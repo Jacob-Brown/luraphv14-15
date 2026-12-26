@@ -69,8 +69,10 @@ impl Lifter<'_, '_> {
                 Some(reg) => Ok(Val::RegBox(reg)),
                 None => unsupported(format!("open upvalue index {}", val_text(key))),
             },
-            Val::RegBox(_) if self.model.v14 => {
-                unsupported("read through an unresolved open upvalue box")
+            Val::RegBox(reg) if self.model.v14 => {
+                // An open upvalue box still names its register: reading
+                // through it is reading that register now.
+                self.read_register(&Val::int(*reg))
             }
             Val::RegBox(_) => Ok(Val::Nil),
             Val::Nil if self.model.v14 => {
@@ -344,8 +346,8 @@ impl Lifter<'_, '_> {
                 }
                 return Ok(());
             }
-            Val::RegBox(_) if self.model.v14 => {
-                return unsupported("write through an unresolved open upvalue box");
+            Val::RegBox(reg) if self.model.v14 => {
+                return self.write_register(&Val::int(*reg), value);
             }
             Val::Nil if self.model.v14 => {
                 let key = self.unresolved_key(key)?;

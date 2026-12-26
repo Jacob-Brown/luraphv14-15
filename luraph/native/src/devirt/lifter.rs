@@ -860,18 +860,23 @@ impl<'p, 'f> Lifter<'p, 'f> {
     }
 
     /// `R[base + i]`: a local array that Luraph keeps in registers.
-    fn register_array(&mut self, key: &Expr) -> Option<(E, E)> {
-        let Expr::Bin(Op::Add, a, b) = key else {
-            return None;
-        };
-        let int = |expr: &E| expr.constant().and_then(Val::as_int);
-        let (base, index) = match (int(a), int(b)) {
-            (_, Some(base)) => (base, a),
-            (Some(base), None) => (base, b),
-            (None, None) => return None,
-        };
-        self.reg_arrays.insert(base);
-        Some((reg(ARRAYS + base), Rc::clone(index)))
+    fn register_array(&mut self, key: &E) -> Option<(E, E)> {
+        if let Expr::Bin(Op::Add, a, b) = &**key {
+            let int = |expr: &E| expr.constant().and_then(Val::as_int);
+            let (base, index): (i64, E) = match (int(a), int(b)) {
+                (_, Some(base)) => (base, Rc::clone(a)),
+                (Some(base), None) => (base, Rc::clone(b)),
+                (None, None) => (0, Rc::clone(key)),
+            };
+            self.reg_arrays.insert(base);
+            return Some((reg(ARRAYS + base), index));
+        }
+        // Any other symbolic index (`top - i`, a bare loop variable, ...):
+        // keep it in the generic register array instead of failing the
+        // block. Reads and writes share the bucket, so a symbolic store
+        // still reads back under the same expression.
+        self.reg_arrays.insert(0);
+        Some((reg(ARRAYS), Rc::clone(key)))
     }
 
     pub fn write_register(&mut self, key: &Val, value: Val) -> Run<()> {
@@ -1082,6 +1087,19 @@ impl<'p, 'f> Lifter<'p, 'f> {
             Val::Boxed(index) => Rc::new(Expr::Upval(Up(*index, None))),
             Val::Nil | Val::Bool(_) | Val::Num(_) | Val::Str(_) => constant(value.clone()),
             Val::List(list) => Rc::new(Expr::List(Rc::clone(list))),
+            Val::Ups(frames) => {
+                // The upvalue collection itself as a value: a constructor
+                // of the frames it holds (reads are exact; writes through
+                // the copy are not, but failing the block is worse).
+                let mut indexes: Vec<i64> = frames.iter().copied().collect();
+                indexes.sort_unstable();
+                let items = indexes
+                    .into_iter()
+                    .map(|index| (None, Rc::new(Expr::Upval(Up(index, None)))))
+                    .collect();
+                Rc::new(Expr::NewTable(items))
+            }
+            Val::OpenUps => Rc::new(Expr::Opaque("open upvalues".into(), "{}".into())),
             Val::Env => global("_ENV"),
             Val::Builtin(name) => Rc::new(Expr::Global(Rc::clone(name))),
             Val::Func(function) => return self.function(function),

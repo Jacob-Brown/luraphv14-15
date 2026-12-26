@@ -1512,8 +1512,12 @@ pub fn hooks(
         (Vec::new(), Vec::new())
     };
     collector.entries.extend(precheck_edit_list);
+    let hooked_source = apply_edits(source, collector.entries)?;
+    if let Ok(path) = std::env::var("DEOB_DUMP_HOOKED") {
+        let _ = std::fs::write(&path, &hooked_source);
+    }
     Ok(Hooked {
-        source: apply_edits(source, collector.entries)?,
+        source: hooked_source,
         programs: collector.programs,
         prechecks,
     })

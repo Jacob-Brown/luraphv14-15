@@ -771,6 +771,13 @@ impl<'f> Dump<'f> {
 
     /// The number of a runtime function the script uses.
     pub fn runtime_number(&self, native: &Native) -> usize {
+        if std::env::var_os("DEOB_DEBUG_NATIVES").is_some() && native.node.get().is_none() {
+            eprintln!(
+                "[native] unbound id={} proto={:?}",
+                native.id,
+                native.proto.get()
+            );
+        }
         let mut runtime = self.runtime.borrow_mut();
         let next = runtime.len() + 1;
         *runtime.entry(native.id).or_insert(next)
