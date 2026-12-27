@@ -362,6 +362,8 @@ pub struct Dump<'f> {
     natives: RefCell<Map<i64, Rc<Native>>>,
     /// Functions of Luraph's runtime that the script uses, in that order.
     runtime: RefCell<Map<i64, usize>>,
+    /// Identity matches for anonymous tables, by table.
+    proto_match: RefCell<Map<usize, Option<i64>>>,
     holders: RefCell<Map<u32, Holder>>,
     lazy: RefCell<Set<i64>>,
     decoders: RefCell<Map<i64, Decoder>>,
@@ -422,6 +424,53 @@ pub fn sequence(capture: &Capture) -> Option<i64> {
     capture.get("__seq")?.as_int()
 }
 
+/// Whether every entry of `a` is deep-equal to the same entry of `b`:
+/// numbers, strings, bools, buffers and builtins exact; function values match
+/// each other (a lifter-built copy holds plain functions where the capture
+/// holds natives); anything symbolic (missing, expressions, open lists on
+/// the `a` side) never matches. `a` is typically a partially known copy of
+/// the captured prototype `b`, so `b` may hold more entries.
+fn same_table(a: &Table, b: &Table) -> bool {
+    fn same_val(a: &Val, b: &Val, seen: &mut HashSet<(*const Table, *const Table)>) -> bool {
+        match (a, b) {
+            (Val::Nil, Val::Nil) => true,
+            (Val::Bool(x), Val::Bool(y)) => x == y,
+            (Val::Num(x), Val::Num(y)) => x == y,
+            (Val::Str(x), Val::Str(y)) => x == y,
+            (Val::Builtin(x), Val::Builtin(y)) => x == y,
+            (Val::Buf(x), Val::Buf(y)) => *x.data.borrow() == *y.data.borrow(),
+            (Val::Native(_), Val::Native(_))
+            | (Val::Native(_), Val::Func(_))
+            | (Val::Func(_), Val::Native(_))
+            | (Val::Func(_), Val::Func(_)) => true,
+            (Val::Table(x), Val::Table(y)) => same_entries(x, y, seen),
+            _ => false,
+        }
+    }
+    fn same_entries(
+        a: &Table,
+        b: &Table,
+        seen: &mut HashSet<(*const Table, *const Table)>,
+    ) -> bool {
+        let pair = (a as *const Table, b as *const Table);
+        if !seen.insert(pair) {
+            return true;
+        }
+        if a.is_open() || b.is_open() {
+            return false;
+        }
+        let ae = a.entries();
+        let be = b.entries();
+        if ae.is_empty() {
+            return false;
+        }
+        let bm: HashMap<&Key, &Val> = be.iter().map(|(k, v)| (k, v)).collect();
+        ae.iter()
+            .all(|(k, v)| bm.get(k).is_some_and(|w| same_val(v, w, seen)))
+    }
+    same_entries(a, b, &mut HashSet::new())
+}
+
 impl<'f> Dump<'f> {
     pub fn read(
         json: &str,
@@ -450,6 +499,7 @@ impl<'f> Dump<'f> {
             tables: RefCell::default(),
             natives: RefCell::default(),
             runtime: RefCell::default(),
+            proto_match: RefCell::default(),
             holders: RefCell::default(),
             lazy: RefCell::default(),
             decoders: RefCell::default(),
@@ -904,6 +954,42 @@ impl<'f> Dump<'f> {
 
     pub fn capture_of(&self, proto: Option<i64>) -> Option<Rc<Capture>> {
         self.by_proto.borrow().get(&proto?).cloned()
+    }
+
+    /// The captured prototype an anonymous table is a copy of, when exactly
+    /// one captured prototype is deeply equal to it. Tables the lifter
+    /// built itself (from constructor opcodes, or by executing a decryptor)
+    /// have no tid, so `capture_of` cannot place them; an exact structural
+    /// match (function values wildcarded) is strong enough identity.
+    pub fn match_proto(&self, table: &Table) -> Option<i64> {
+        let at = table as *const Table as usize;
+        if let Some(found) = self.proto_match.borrow().get(&at) {
+            return *found;
+        }
+        let mut found = None;
+        if !table.is_open() {
+            let mut ambiguous = false;
+            for tid in self.by_proto.borrow().keys() {
+                let Some(candidate) = self.table(*tid) else {
+                    continue;
+                };
+                if candidate.is_open() {
+                    continue;
+                }
+                if same_table(table, &candidate) {
+                    if found.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    found = Some(*tid);
+                }
+            }
+            if ambiguous {
+                found = None;
+            }
+        }
+        self.proto_match.borrow_mut().insert(at, found);
+        found
     }
 
     pub fn capture_of_state(&self, state: Option<i64>) -> Option<Rc<Capture>> {

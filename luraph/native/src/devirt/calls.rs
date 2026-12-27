@@ -454,17 +454,31 @@ impl Lifter<'_, '_> {
     }
 
     /// v14: a function that gets a prototype and a list of upvalues makes a
-    /// closure, whatever it is.
+    /// closure, whatever it is. A prototype table the lifter built itself
+    /// (no tid) counts when it is an exact copy of a captured prototype:
+    /// the captured table then stands for it.
     fn factory(&self, args: &[Val]) -> Option<Rc<Closure>> {
         args.windows(2).find_map(|pair| {
-            let [Val::Table(proto), upvalues @ Val::Table(_)] = pair else {
+            let [Val::Table(proto), upvalues] = pair else {
                 return None;
             };
-            self.dump.capture_of(proto.tid)?;
-            let proto = Proto::Table(Rc::clone(proto));
+            let upvalues = match upvalues {
+                ups @ Val::Table(_) => list_items(ups),
+                Val::Bool(false) | Val::Nil => Vec::new(),
+                _ => return None,
+            };
+            let tid = match proto.tid {
+                Some(tid) if self.dump.capture_of(Some(tid)).is_some() => Some(tid),
+                _ => self.dump.match_proto(proto),
+            }?;
+            self.dump.capture_of(Some(tid))?;
+            let proto = Proto::Table(match proto.tid {
+                Some(orig) if orig == tid => Rc::clone(proto),
+                _ => self.dump.table(tid)?,
+            });
             Some(Closure::new(
                 proto,
-                list_items(upvalues),
+                upvalues,
                 Some(self.model),
                 None,
             ))
