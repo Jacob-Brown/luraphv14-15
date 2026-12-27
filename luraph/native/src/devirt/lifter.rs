@@ -834,7 +834,11 @@ impl<'p, 'f> Lifter<'p, 'f> {
             Some(_) if n < 1 && !self.model.v14 => {
                 return unsupported(format!("read below the stack VM's frame (register {n})"));
             }
-            None if n < 0 || (1025..800_000).contains(&n) => {
+            // No upper bound: v15 register files run past 1024 registers
+            // (1265 seen in the wild), so a wide index is as likely a
+            // large frame as garbage; garbage is caught by the walk's
+            // step and path limits instead.
+            None if n < 0 => {
                 return unsupported(format!("corrupt/encrypted register index {n}"));
             }
             _ => {}
@@ -924,7 +928,8 @@ impl<'p, 'f> Lifter<'p, 'f> {
             Some(_) if n < 1 && !self.model.v14 => {
                 return unsupported(format!("store below the stack VM's frame (register {n})"));
             }
-            None if n < 0 || (1025..800_000).contains(&n) => {
+            None if n < 0 => {
+                // See read_register: no upper bound on register indices.
                 return unsupported(format!("corrupt/encrypted register store {n}"));
             }
             _ => {}
