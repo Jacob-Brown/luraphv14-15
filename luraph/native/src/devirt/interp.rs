@@ -526,7 +526,28 @@ impl Lifter<'_, '_> {
         Ok(Val::Table(table))
     }
 
+    /// An open-upvalue box still names its register: operating through
+    /// it operates on the register's current value, as indexing and
+    /// storing through it already do.
+    fn unbox(&mut self, value: &Val) -> Run<Val> {
+        if self.model.v14
+            && let Val::RegBox(reg) = value
+        {
+            return self.read_register(&Val::int(*reg));
+        }
+        Ok(value.clone())
+    }
+
     pub fn binop(&mut self, op: Op, a: &Val, b: &Val) -> Run<Val> {
+        // Only where the boxed operand would otherwise fail the block
+        // (arithmetic, ordering, concat): equality on boxes keeps its
+        // identity meaning, as before.
+        let (a_owned, b_owned) = if matches!(op, Op::Eq | Op::Ne) {
+            (a.clone(), b.clone())
+        } else {
+            (self.unbox(a)?, self.unbox(b)?)
+        };
+        let (a, b) = (&a_owned, &b_owned);
         let symbolic = |value: &Val| matches!(value, Val::Expr(_) | Val::List(_) | Val::Regs);
         if symbolic(a) || symbolic(b) {
             return self.binary(op, a, b);
@@ -546,6 +567,16 @@ impl Lifter<'_, '_> {
                 Val::Num(arith(op, a, b))
             }
             Op::Concat => {
+                if self.model.v14 && (a.is_nil() || b.is_nil()) {
+                    // A lost (nil) side of a concatenation: keep the
+                    // expression symbolic, like nil arithmetic above,
+                    // instead of failing the block.
+                    let known = |value: &Val, side: &str| match value {
+                        Val::Nil => Val::expr(Expr::Missing(Some(text_key(side)))),
+                        value => value.clone(),
+                    };
+                    return self.binary(op, &known(a, "concat-left"), &known(b, "concat-right"));
+                }
                 let text = |value: &Val| match value {
                     Val::Str(text) => Some(text.to_vec()),
                     Val::Num(value) => Some(number_text(*value).into_bytes()),
@@ -583,8 +614,25 @@ impl Lifter<'_, '_> {
     }
 
     fn unop(&mut self, op: UnOp, value: &Val) -> Run<Val> {
+        // As in binop: only where the boxed operand would fail (`-box`,
+        // `#box`); `not box` keeps meaning the box itself.
+        let owned = if matches!(op, UnOp::Not) {
+            value.clone()
+        } else {
+            self.unbox(value)?
+        };
+        let value = &owned;
         if matches!(value, Val::Expr(_) | Val::List(_)) {
             return self.unary(op, value);
+        }
+        if self.model.v14 && value.is_nil() && !matches!(op, UnOp::Not) {
+            // A lost (nil) operand: keep the operation symbolic, like
+            // nil arithmetic and concatenation, instead of failing.
+            let side = match op {
+                UnOp::Minus => "unm",
+                _ => "len",
+            };
+            return self.unary(op, &Val::expr(Expr::Missing(Some(text_key(side)))));
         }
         Ok(match (op, value) {
             (UnOp::Not, value) => Val::Bool(!value.truthy()),
