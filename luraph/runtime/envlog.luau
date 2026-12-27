@@ -1779,6 +1779,20 @@ do
         end
 end
 
+-- representative string for a string-typed proxy with no known value: the
+-- property name itself ("Name", "Text", ...), or the class for ClassName.
+-- String methods on such proxies are answered for real on it (see the
+-- intercepts in onCall and wrapLib), so guards like `Name:find(" ")` see the
+-- same answer a plain username would give instead of a truthy symbolic proxy.
+function CHAIN.strRepresent(p)
+        local info = INFO[p]
+        if info.key == "ClassName" then
+                local par = info.parent and INFO[info.parent]
+                if par and par.className then return par.className end
+        end
+        return info.hint or (R.type(info.key) == "string" and info.key) or info.name or ""
+end
+
 local function onCall(p, ...)
         checkBudget()
         local info = INFO[p]
@@ -1806,6 +1820,24 @@ local function onCall(p, ...)
         if CFG.falsy and R.type(name) == "string" and R.find("," .. CFG.falsy .. ",", "," .. name .. ",", 1, true) then
                 emit({ text = calleeText .. "(" .. fmtArgs(R.unpack(args, 1, args.n)) .. ") --> false" })
                 return false
+        end
+
+        -- string methods on string-typed proxies (LocalPlayer.Name and friends):
+        -- answer for real on the representative string. The generic symbolic
+        -- answer is a truthy proxy, which fires `if Name:find(" ") then ...`
+        -- guards that a real username (no space, no hyphen) passes.
+        if isMethod and R.type(name) == "string" and isP(info.parent)
+                and INFO[info.parent].tname == "string" and R.type(string[name]) == "function" then
+                local hasProxyArg = false
+                for i = 1, args.n do if isP(args[i]) then hasProxyArg = true break end end
+                if not hasProxyArg then
+                        local res = table.pack(R.pcall(string[name], CHAIN.strRepresent(info.parent), R.unpack(args, 1, args.n)))
+                        if res[1] then
+                                emit({ text = calleeText .. "(" .. fmtArgs(R.unpack(args, 1, args.n)) .. ")" })
+                                return R.unpack(res, 2, res.n)
+                        end
+                        -- a real error (bad pattern etc.): fall through to generic handling
+                end
         end
 
         -- datatype constructors are pure: keep them inline
@@ -2989,6 +3021,15 @@ local function wrapLib(libName, lib, tname)
                         local label = libName .. "." .. k
                         out[k] = function(...)
                                 if anyProxy(...) then
+                                        -- string lib on a string-typed proxy: answer for real
+                                        -- (see the matching intercept in onCall)
+                                        if libName == "string" then
+                                                local a1 = ...
+                                                if isP(a1) and INFO[a1] and INFO[a1].tname == "string"
+                                                        and not anyProxy(R.select(2, ...)) then
+                                                        return R.reraise(R.pcall(f, CHAIN.strRepresent(a1), R.select(2, ...)))
+                                                end
+                                        end
                                         return exprP(label .. "(" .. fmtArgs(...) .. ")", tname)
                                 end
                                 return R.reraise(R.pcall(f, ...))
