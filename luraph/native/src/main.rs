@@ -312,12 +312,14 @@ fn publish_artifacts(job: &Job<'_>, dir: &Path, output: &Path, base: &Path) -> R
     Ok(())
 }
 
+/// Processes one file. True when an output was written for it (lifted,
+/// loaded text, or a trace); false when it was withheld as incomplete.
 fn process_file(
     input: &Path,
     args: &Args,
     root: &Path,
     harness: &mut Option<Harness>,
-) -> Result<()> {
+) -> Result<bool> {
     let raw = fs::read(input)?;
     let detected = args.detected_for(&raw);
     let (plugin, confidence) = (detected.plugin, detected.confidence);
@@ -401,14 +403,18 @@ fn process_file(
         let (result, outcome) =
             driver::run(&job, root, harness.as_ref().unwrap(), source_path, &source)?;
         ui::stage("write", None);
-        write_output(&result, &output)?;
-        progress!("[+] result: {}", output.display());
+        // Below the minimum completeness nothing is written out: the
+        // partial lift is withheld rather than shown.
+        if !matches!(outcome, Outcome::BelowThreshold(_)) {
+            write_output(&result, &output)?;
+            progress!("[+] result: {}", output.display());
+        }
         Ok(outcome)
     })();
     let artifacts = publish_artifacts(&job, workdir.path(), &output, &base);
     let outcome = result.and_then(|outcome| artifacts.map(|()| outcome))?;
     let stats = match &outcome {
-        Outcome::Lifted(stats) => Some(*stats),
+        Outcome::Lifted(stats) | Outcome::BelowThreshold(stats) => Some(*stats),
         _ => None,
     };
     let reason = match &outcome {
@@ -423,7 +429,7 @@ fn process_file(
         "complete": match &outcome {
             Outcome::Lifted(stats) => stats.verdict() == Verdict::Complete,
             Outcome::Loaded(error) => error.is_none(),
-            Outcome::Trace(_) => false,
+            Outcome::Trace(_) | Outcome::BelowThreshold(_) => false,
         },
         "functions": stats.map(|stats| stats.functions - stats.failed),
         "incomplete": stats.map(|stats| stats.incomplete),
@@ -448,6 +454,28 @@ fn process_file(
                 ));
             }
         }
+        Outcome::BelowThreshold(stats) => {
+            let recovered = stats.functions - stats.failed;
+            ui::done(&format!(
+                "{} {}/{}",
+                ui::paint("Functions Recovered:", ui::WHITE),
+                recovered,
+                stats.functions
+            ));
+            for line in gaps(&stats) {
+                ui::warn(&line);
+            }
+            if stats.invalid {
+                ui::error("Deobfuscation Failed: the lifted output is not valid Luau; output withheld");
+            } else {
+                ui::error(&format!(
+                    "Deobfuscation Failed: only {:.1}% of functions fully lifted (minimum {}%); output withheld",
+                    stats.share(),
+                    lift::min_complete()
+                ));
+            }
+            return Ok(false);
+        }
         Outcome::Trace(_) if args.no_devirt => {
             ui::done(&ui::paint("Trace written", ui::PINK));
         }
@@ -459,7 +487,7 @@ fn process_file(
             ui::warn("The output is only a trace of what the script does when it runs");
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// What was recovered, what is missing, and the verdict.
@@ -628,9 +656,10 @@ fn main_impl() -> Result<u8> {
                             eprintln!("{}", ui::paint(&name, ui::GRAY));
                         }
                         match process_file(input, args, root, &mut harness) {
-                            Ok(()) => {
+                            Ok(true) => {
                                 done.fetch_add(1, Ordering::Relaxed);
                             }
+                            Ok(false) => {}
                             Err(error) => {
                                 ui::event(serde_json::json!({"event": "error", "message": format!("{error:#}")}));
                                 ui::error(&format!("Failed on {name}: {error:#}"));
@@ -651,7 +680,8 @@ fn main_impl() -> Result<u8> {
                 eprintln!("{}", ui::paint(&name, ui::GRAY));
             }
             match process_file(input, &args, &root, &mut harness) {
-                Ok(()) => succeeded += 1,
+                Ok(true) => succeeded += 1,
+                Ok(false) => {}
                 Err(error) => {
                     ui::event(serde_json::json!({"event": "error", "message": format!("{error:#}")}));
                     ui::error(&format!("Failed on {name}: {error:#}"));

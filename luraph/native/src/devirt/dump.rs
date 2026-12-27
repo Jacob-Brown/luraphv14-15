@@ -19,10 +19,15 @@ enum Raw<'a> {
     Bool(bool),
     Num(f64),
     Str(&'a str),
+    /// A string of the dump's "strings" section, by 1-based index: emitted
+    /// once there and referenced everywhere it is shared.
+    StrRef(u32),
     Table(i64),
     Builtin(&'a str),
     Native(i64, Option<i64>, Option<Made<'a>>),
     Buf(&'a str),
+    /// A buffer of the dump's "buffers" section, by 1-based index.
+    BufRef(u32),
     Global(&'a str),
     Vector([f64; 3]),
     Opaque(&'a str, &'a str),
@@ -73,6 +78,7 @@ impl<'de> Visitor<'de> for RawVisitor {
         while let Some(key) = map.next_key::<&str>()? {
             match key {
                 "s" => value = Some(Raw::Str(map.next_value()?)),
+                "sr" => value = Some(Raw::StrRef(map.next_value()?)),
                 "t" => value = Some(Raw::Table(map.next_value()?)),
                 "f" => value = Some(Raw::Builtin(map.next_value()?)),
                 "lf" => value = Some(Raw::Native(map.next_value()?, None, None)),
@@ -97,6 +103,7 @@ impl<'de> Visitor<'de> for RawVisitor {
                     }));
                 }
                 "b" => value = Some(Raw::Buf(map.next_value()?)),
+                "br" => value = Some(Raw::BufRef(map.next_value()?)),
                 "g" => value = Some(Raw::Global(map.next_value()?)),
                 "vec" => {
                     let parts: Vec<Raw<'_>> = map.next_value()?;
@@ -167,6 +174,12 @@ struct RawDump<'a> {
     proto_arg1: Option<IndexMap<&'a str, Raw<'a>>>,
     #[serde(borrow, default)]
     proto_upvalues: RawCaptures<'a>,
+    /// Hex strings shared by the dump, referenced as {"sr":id} (1-based).
+    #[serde(borrow, default)]
+    strings: Vec<&'a str>,
+    /// Hex buffers shared by the dump, referenced as {"br":id} (1-based).
+    #[serde(borrow, default)]
+    buffers: Vec<&'a str>,
     #[serde(default)]
     root_callee: serde_json::Value,
     #[serde(default)]
@@ -353,6 +366,10 @@ pub struct Dump<'f> {
     lazy: RefCell<Set<i64>>,
     decoders: RefCell<Map<i64, Decoder>>,
     pub constants: RefCell<IndexMap<String, Val>>,
+    /// The dump's shared strings and buffers, referenced as {"sr":id} and
+    /// {"br":id} (1-based): decoded once, shared by every capture using them.
+    strings: Vec<Bytes>,
+    buffers: Vec<Rc<Buf>>,
     late: RefCell<Map<(i64, Key), Val>>,
     by_operand: RefCell<HashMap<(Decoder, String), Option<Val>>>,
     labels: HashMap<i64, String>,
@@ -462,6 +479,8 @@ impl<'f> Dump<'f> {
                 .collect(),
             root: (!raw.root_callee.is_null()).then(|| label(&raw.root_callee)),
             candidates: raw.root_candidates.iter().flatten().map(label).collect(),
+            strings: raw.strings.iter().map(|hex| unhex(hex).into()).collect(),
+            buffers: raw.buffers.iter().map(|hex| Buf::new(unhex(hex))).collect(),
             captures: RefCell::default(),
             traced: 0,
             by_proto: RefCell::default(),
@@ -517,6 +536,12 @@ impl<'f> Dump<'f> {
             Raw::Bool(value) => Val::Bool(*value),
             Raw::Num(value) => Val::Num(*value),
             Raw::Str(hex) => Val::Str(unhex(hex).into()),
+            Raw::StrRef(id) => Val::Str(
+                self.strings
+                    .get(*id as usize - 1)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
             Raw::Table(id) => Val::Table(self.make_table(*id)),
             Raw::Builtin(name) => Val::Builtin((*name).into()),
             Raw::Native(id, proto, made) => {
@@ -540,6 +565,12 @@ impl<'f> Dump<'f> {
                 Val::Native(Rc::clone(native))
             }
             Raw::Buf(hex) => Val::Buf(Buf::new(unhex(hex))),
+            Raw::BufRef(id) => Val::Buf(
+                self.buffers
+                    .get(*id as usize - 1)
+                    .cloned()
+                    .unwrap_or_else(|| Buf::new(Vec::new())),
+            ),
             Raw::Global("ENV") => Val::Env,
             Raw::Global(name) => Val::Builtin((*name).into()),
             Raw::Vector(parts) => Val::expr(Expr::Vector(*parts)),
@@ -726,7 +757,136 @@ impl<'f> Dump<'f> {
                     };
                     let field = source.functions.get(&key).copied();
                     let field = field.filter(|_| is_object(table, &source.functions));
-                    if let Some(node) = field.or_else(assigned) {
+                    let assigned_hit = assigned();
+                    let hit = field.or(assigned_hit);
+                    if std::env::var_os("DEOB_DEBUG_NATIVES").is_some() {
+                        eprintln!(
+                            "[bind] hit={} field={} assigned={} name={name} key={key:?} tid={:?}",
+                            hit.is_some(),
+                            field.is_some(),
+                            assigned_hit.is_some(),
+                            table.tid
+                        );
+                    }
+                    if let Some(node) = hit {
+                        native.node.set(Some(node));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tentative binds for tables the capture names after the maker
+    /// (`__venv1`): that name is not the table's local in the source, so
+    /// the by-name lookup above misses tables the loader fills by index
+    /// assignment. Two guesses, strongest first: when most of a table's
+    /// still-unbound natives sit at keys assigned under one source
+    /// name, strictly ahead of every other name, that name is its
+    /// local; and where exactly one function is assigned at a native's
+    /// key anywhere in the source, it is that key's function. The
+    /// caller lifts with these binds and keeps the result only if it is
+    /// no worse by every measure (see rounds), so a wrong guess costs
+    /// one lift, never the output.
+    pub fn bind_inferred(&self) {
+        for capture in self.captures.borrow().values() {
+            let Ok(model) = self.model_of(capture) else {
+                continue;
+            };
+            let source = &model.source;
+            if source.assigned.is_empty() {
+                continue;
+            }
+            for (_name, value) in capture.iter() {
+                let Val::Table(table) = value else {
+                    continue;
+                };
+                let entries: Vec<(Key, Rc<Native>)> = table
+                    .entries()
+                    .into_iter()
+                    .filter_map(|(key, value)| match value {
+                        Val::Native(native) if native.node.get().is_none() => Some((key, native)),
+                        _ => None,
+                    })
+                    .collect();
+                if entries.len() < 2 {
+                    continue;
+                }
+                let mut counts: HashMap<Rc<[u8]>, usize> = HashMap::default();
+                for (key, _) in &entries {
+                    let mut seen: HashSet<Rc<[u8]>> = HashSet::default();
+                    for (assigned_name, assigned_key) in source.assigned.keys() {
+                        if assigned_key == key && seen.insert(Rc::clone(assigned_name)) {
+                            *counts.entry(Rc::clone(assigned_name)).or_default() += 1;
+                        }
+                    }
+                }
+                let mut ranked: Vec<(&Rc<[u8]>, usize)> =
+                    counts.iter().map(|(n, c)| (n, *c)).collect();
+                ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+                let Some((name, count)) = ranked.first() else {
+                    continue;
+                };
+                let ahead = ranked.get(1).is_none_or(|(_, next)| *next < *count);
+                if *count < 2 || *count * 2 <= entries.len() || !ahead {
+                    continue;
+                }
+                for (key, native) in &entries {
+                    if let Some(node) = source
+                        .assigned
+                        .get(&((*name).clone(), key.clone()))
+                        .copied()
+                    {
+                        if std::env::var_os("DEOB_DEBUG_NATIVES").is_some() {
+                            eprintln!(
+                                "[bind-inferred] {} key={key:?} tid={:?}",
+                                String::from_utf8_lossy(name),
+                                table.tid
+                            );
+                        }
+                        native.node.set(Some(node));
+                    }
+                }
+            }
+        }
+        // Second guess, per native: one function is assigned at this
+        // key anywhere in the source. Unsafe alone (numeric keys
+        // collide across tables), but the caller verifies the lift.
+        for capture in self.captures.borrow().values() {
+            let Ok(model) = self.model_of(capture) else {
+                continue;
+            };
+            let source = &model.source;
+            if source.assigned.is_empty() {
+                continue;
+            }
+            for (_name, value) in capture.iter() {
+                let Val::Table(table) = value else {
+                    continue;
+                };
+                for (key, value) in table.entries() {
+                    let Val::Native(native) = value else {
+                        continue;
+                    };
+                    if native.node.get().is_some() {
+                        continue;
+                    }
+                    let mut found: Option<&'static super::ast::Function> = None;
+                    for ((_, assigned_key), function) in source.assigned.iter() {
+                        if assigned_key == &key {
+                            match found {
+                                None => found = Some(*function),
+                                Some(prev) if std::ptr::eq(prev, *function) => {}
+                                Some(_) => {
+                                    found = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(node) = found {
+                        if std::env::var_os("DEOB_DEBUG_NATIVES").is_some() {
+                            eprintln!("[bind-by-key] key={key:?} tid={:?}", table.tid);
+                        }
                         native.node.set(Some(node));
                     }
                 }

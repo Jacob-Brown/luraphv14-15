@@ -25,6 +25,7 @@ mod walk;
 
 pub use dump::{Fetch, Replaced};
 
+use crate::devirt::value::Val;
 use crate::capture::chunk_key;
 use crate::process::Deadline;
 use crate::rounds::Round;
@@ -64,6 +65,9 @@ pub struct Engine {
     v14: bool,
     /// The harness took a part of the script for all of it (see `is_part`).
     from_first: bool,
+    /// Bind natives by inferred table names too (see `Dump::bind_inferred`):
+    /// the trial lift the rounds run after the trusted one.
+    tentative: bool,
 }
 
 /// How much of a v14 lift still looks like Luraph's own start-up code.
@@ -127,7 +131,14 @@ impl Engine {
             memory: Default::default(),
             v14,
             from_first: false,
+            tentative: false,
         })
+    }
+
+    /// Also bind natives whose table's source name is only inferred
+    /// from its keys (see `Dump::bind_inferred`).
+    pub fn set_tentative(&mut self, on: bool) {
+        self.tentative = on;
     }
 
     /// Lifts the script from a capture of it. `patches` are those that the
@@ -155,8 +166,35 @@ impl Engine {
             let fetch = fetch.as_mut().map(|fetch| &mut **fetch as Fetch<'_>);
             let memory = std::mem::take(&mut self.memory.1);
             let mut dump = dump::Dump::read(capture, self.models.clone(), fetch, memory)?;
-            if at == 0 && self.v14 {
-                roots.extend(dump.candidates.iter().take(4).cloned().map(Some));
+            if self.tentative {
+                dump.bind_inferred();
+            }
+            if at == 0 {
+                if self.v14 {
+                    roots.extend(dump.candidates.iter().take(4).cloned().map(Some));
+                }
+                if dump.root.is_none() {
+                    // No root callee was captured (the harness could not
+                    // tell which function the script starts with): try the
+                    // first functions made, by creation order, as roots.
+                    let mut keys: Vec<(i64, String)> = dump
+                        .captures
+                        .borrow()
+                        .iter()
+                        .filter_map(|(key, capture)| {
+                            capture
+                                .get("__seq")
+                                .and_then(Val::as_int)
+                                .map(|seq| (seq, key.clone()))
+                        })
+                        .collect();
+                    keys.sort();
+                    for (_, key) in keys.into_iter().take(4) {
+                        if !roots.contains(&Some(key.clone())) {
+                            roots.push(Some(key));
+                        }
+                    }
+                }
             }
             at += 1;
             if root.is_some() {
@@ -183,7 +221,10 @@ impl Engine {
                 at -= 1;
                 continue;
             }
-            let score = if roots.len() > 1 {
+            // an empty program is the worst outcome, never a stopping point
+            let score = if lifted.text.trim().is_empty() {
+                usize::MAX
+            } else if roots.len() > 1 {
                 scaffold(&textpass::polish(&self.parser, &lifted.text)?)
             } else {
                 0

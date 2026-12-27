@@ -83,7 +83,17 @@ impl<'a> Runtime<'a> {
             return false;
         }
         self.tried = true;
-        let settings = trace_settings(self.input, &self.once_file, self.input.cfg, self.timeout());
+        // A run the watchdog had to stop (cut) often never answers in
+        // serve mode either, so probing it can burn a whole execution
+        // (tens of seconds on loader scripts) before timing out. Probe
+        // those briefly; some cut runs do serve, and the live session is
+        // worth far more than the probe costs when it works.
+        let probe = if trace::is_cut(self.input.run_text) {
+            self.timeout().min(Duration::from_secs(45))
+        } else {
+            self.timeout()
+        };
+        let settings = trace_settings(self.input, &self.once_file, self.input.cfg, probe);
         let result = Live::start(self.harness, settings, deadline).and_then(|(live, first)| {
             let served = trace::contract(&first.body);
             if flag("DEOB_SERVE_DIFF") {
@@ -215,16 +225,26 @@ fn is_complete(first: &str, live: &str) -> Result<bool> {
     let first: Value = serde_json::from_str(first)?;
     let live: Value = serde_json::from_str(live)?;
     let functions = |capture: &Value| capture["protos"].as_object().map(Map::len);
+    // a string value, inline ({"s":hex}) or as a shared-section reference
+    // ({"sr":id} into the dump's "strings")
+    let text = |capture: &Value, node: &Value| -> Option<String> {
+        if let Some(s) = node["s"].as_str() {
+            return Some(s.to_owned());
+        }
+        let id = node["sr"].as_u64()?;
+        capture["strings"]
+            .as_array()
+            .and_then(|strings| strings.get((id - 1) as usize))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
     let root = |capture: &Value| {
         let id = match &capture["root_callee"] {
             Value::String(id) => id.clone(),
             id => id.to_string(),
         };
         let proto = &capture["protos"][&id];
-        (
-            proto["__seq"].as_u64(),
-            proto["__maker"]["s"].as_str().map(str::to_owned),
-        )
+        (proto["__seq"].as_u64(), text(capture, &proto["__maker"]))
     };
     Ok(
         functions(&live).context("no prototypes")? >= functions(&first).unwrap_or_default()
@@ -478,6 +498,133 @@ pub fn run(
                     trim(&format!("{error:#}"), 400)
                 );
                 break;
+            }
+        }
+    }
+    // More lifts with tentative bindings for the runtime stubs the
+    // trusted binds could not name (see Dump::bind_inferred), with
+    // constant rounds of their own: bodies lifted for the first time
+    // ask for constants the trusted rounds never needed. Kept only if
+    // the settled result is no worse by every measure and actually
+    // lifts some of the stubs: a wrongly bound helper can lift
+    // cleanly yet call through constants that were never decoded, and
+    // that must not win.
+    if flag("DEVIRT_TRIAL_DEBUG") {
+        eprintln!(
+            "[*] trial check: late={} best={}",
+            deadline.is_late(),
+            best.is_some()
+        );
+    }
+    if !flag("DEVIRT_NO_TENTATIVE") && !deadline.is_late() {
+        let stubs = |text: &str| text.matches("local function luraph_runtime").count();
+        let markers = |text: &str| text.matches("--[[ constant not decoded ]]").count();
+        let base = best.as_ref().and_then(|current| {
+            fs::read_to_string(&current.file)
+                .ok()
+                .map(|text| (current.stats, text))
+        });
+        if let Some((base_stats, base_text)) = base {
+            let base_stubs = stubs(&base_text);
+            if flag("DEVIRT_TRIAL_DEBUG") {
+                eprintln!("[*] trial base: stubs={base_stubs}");
+            }
+            if base_stubs > 0 {
+                engine.set_tentative(true);
+                let mut trial_patches = last_patches.clone();
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                let mut settled: Option<Round> = None;
+                let mut last_markers = usize::MAX;
+                for round_no in 0..4 {
+                    if deadline.is_late() {
+                        break;
+                    }
+                    let round = match lift_round(&mut engine, &mut runtime, &trial_patches, deadline) {
+                        Ok(round) => round,
+                        Err(error) => {
+                            if flag("DEVIRT_TRIAL_DEBUG") {
+                                eprintln!("[*] trial lift failed: {error:#}");
+                            }
+                            break;
+                        }
+                    };
+                    let new: Vec<String> =
+                        round.requests.difference(&seen).cloned().collect();
+                    seen.extend(round.requests.iter().cloned());
+                    trial_patches = round.patches.clone();
+                    // Wrong binds poison the lift at once; more rounds
+                    // decode constants, they do not unpoison it.
+                    let hopeless = round.stats.share() < base_stats.share()
+                        && round.stats.errors + round.stats.fallbacks
+                            > base_stats.errors + base_stats.fallbacks;
+                    // Marker holes from lost values do not decode away;
+                    // stop once they sit over budget without shrinking.
+                    let now_markers = round.text.matches("--[[ constant not decoded ]]").count();
+                    let over_budget = now_markers
+                        > markers(&base_text)
+                            + 2 * base_stubs.saturating_sub(stubs(&round.text));
+                    let blown = round_no >= 1 && over_budget && now_markers >= last_markers;
+                    last_markers = now_markers;
+                    settled = Some(round);
+                    if new.is_empty() || hopeless || blown {
+                        break;
+                    }
+                    let paths: Vec<String> = seen.iter().cloned().collect();
+                    let mut force =
+                        |requests: &[String]| runtime.force(requests, &trial_patches, deadline);
+                    let forced = force(&paths)
+                        .and_then(|line| fs::write(&config.ppath, line).map_err(Into::into));
+                    if let Err(error) = forced {
+                        if flag("DEVIRT_TRIAL_DEBUG") {
+                            eprintln!("[*] trial force failed: {error:#}");
+                        }
+                        break;
+                    }
+                }
+                engine.set_tentative(false);
+                if let Some(round) = settled
+                    && let Ok(text) = textpass::polish(ast, &round.text)
+                {
+                    let (s, b) = (&round.stats, &base_stats);
+                    // A body lifted for the first time may expose a lost
+                    // constant or two along the way (marked, honest
+                    // holes); budget two per stub resolved. More than
+                    // that means the binds were wrong, not unlucky.
+                    let keep = s.functions >= b.functions
+                        && s.share() >= b.share()
+                        && stubs(&text) < base_stubs
+                        && markers(&text)
+                            <= markers(&base_text) + 2 * base_stubs.saturating_sub(stubs(&text))
+                        && s.errors + s.fallbacks <= b.errors + b.fallbacks;
+                    if flag("DEVIRT_TRIAL_DEBUG") {
+                        eprintln!(
+                            "[*] trial: funcs {}/{} share {:.1}/{:.1} stubs {}/{} markers {}/{} errs {}/{} keep={keep}",
+                            s.functions,
+                            b.functions,
+                            s.share(),
+                            b.share(),
+                            stubs(&text),
+                            base_stubs,
+                            markers(&text),
+                            markers(&base_text),
+                            s.errors + s.fallbacks,
+                            b.errors + b.fallbacks
+                        );
+                    }
+                    if keep {
+                        progress!(
+                            "[*] inferred bindings lifted {} runtime stubs cleanly",
+                            base_stubs - stubs(&text)
+                        );
+                        let _ = fs::write(&best_path, &text);
+                        best = Some(Best {
+                            stats: round.stats,
+                            worth: 0.0,
+                            file: best_path.clone(),
+                            round: last_round,
+                        });
+                    }
+                }
             }
         }
     }

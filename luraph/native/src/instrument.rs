@@ -519,8 +519,11 @@ fn closure_hook(
             .enumerate()
             .map(|(i, nm)| format!("__PA[{proto}].__venv{}={nm};", i + 1))
             .collect::<String>();
+        // Guarded: some factory branches reach this point with no closure
+        // or no proto (both nil), and indexing __PF/__PA with nil raises —
+        // the VM catches that and retries forever, so no proto is recorded.
         format!(
-            " __PF[{closure}]={proto} if __PA and not __PA[{proto}] then __PA[{proto}]={{}};__PA.n=__PA.n+1;__PA[{proto}].__seq=__PA.n;__PA[{proto}].__maker=\"{chunk}@{line},{col}\";__PK[{proto}]={closure};{bindings}{externals} end "
+            " if {closure}~=nil and {proto}~=nil then __PF[{closure}]={proto} end if __PA and {closure}~=nil and {proto}~=nil and not __PA[{proto}] then __PA[{proto}]={{}};__PA.n=__PA.n+1;__PA[{proto}].__seq=__PA.n;__PA[{proto}].__maker=\"{chunk}@{line},{col}\";__PK[{proto}]={closure};{bindings}{externals} end "
         )
     } else {
         let (key, limit, trailing) = if matches!(kind, CaptureKind::Dispatch) {
@@ -529,7 +532,7 @@ fn closure_hook(
             (Cow::Borrowed(proto), 8192, "")
         };
         format!(
-            " __PF[{closure}]={key} if __PA and __PA.n<{limit} and {proto}~=nil and not __PA[{proto}] then __PA[{proto}]={{}};__PA.n=__PA.n+1;__PA[{proto}].__seq=__PA.n;__PA[{proto}].__maker=\"{chunk}@{line},{col}\";__PK[{key}]={closure};{bindings} end {trailing}"
+            " if {closure}~=nil then __PF[{closure}]={key} end if __PA and __PA.n<{limit} and {closure}~=nil and {proto}~=nil and not __PA[{proto}] then __PA[{proto}]={{}};__PA.n=__PA.n+1;__PA[{proto}].__seq=__PA.n;__PA[{proto}].__maker=\"{chunk}@{line},{col}\";__PK[{key}]={closure};{bindings} end {trailing}"
         )
     }
 }
@@ -990,6 +993,48 @@ fn precheck_shape(func: &Node) -> bool {
         })
 }
 
+/// How deep an index chain reaches (`a.b.c` is 2), and whether it roots
+/// at a plain local/parameter.
+fn chain_depth(node: &Node) -> Option<usize> {
+    let mut depth = 0;
+    let mut node = unwrap(node, false);
+    loop {
+        match tag(node) {
+            "AstExprIndexName" | "AstExprIndexExpr" => {
+                depth += 1;
+                node = unwrap(&node["expr"], false);
+            }
+            "AstExprLocal" => return Some(depth),
+            _ => return None,
+        }
+    }
+}
+
+/// The relaxed check shape: like `precheck_shape`, but the environment is
+/// read through a table (`self.env.game.PlaceId`) instead of a bare
+/// global, as loader-style checks do. Only trusted when a comparison
+/// against a constant also evidences the key (see `precheck_edits`).
+fn precheck_shape_relaxed(func: &Node) -> bool {
+    if array(func, "args").len() > 1 || func["vararg"].as_bool() == Some(true) {
+        return false;
+    }
+    if body(func).is_empty() {
+        return false;
+    }
+    let mut returns = Vec::new();
+    precheck_returns(func, &mut returns, true);
+    !returns.is_empty()
+        && returns.iter().all(|statement| {
+            let list = array(statement, "list");
+            list.len() == 1 && precheck_return_ok(&list[0])
+        })
+        && returns.iter().any(|statement| {
+            array(statement, "list")
+                .first()
+                .is_some_and(|expr| chain_depth(expr).is_some_and(|depth| depth >= 2))
+        })
+}
+
 /// The key of a table item as text, and whether it indexes by string.
 fn precheck_key(item: &Node) -> Option<(String, bool)> {
     let key = &item["key"];
@@ -1110,10 +1155,22 @@ fn precheck_calls<'a>(
                     .any(|func| func["location"].as_str() == Some(skip_loc));
                 if tag(node) == "AstExprCall" && !inside_skip {
                     let callee = &node["func"];
+                    // The table the method hangs off: a local is the norm
+                    // (`self:check()`, `T.check()`), but loader code also
+                    // calls through field chains and call results.
+                    let base_ok = |expr: &Node| {
+                        matches!(
+                            tag(expr),
+                            "AstExprLocal"
+                                | "AstExprGlobal"
+                                | "AstExprIndexName"
+                                | "AstExprIndexExpr"
+                                | "AstExprCall"
+                        )
+                    };
                     let hits = match tag(callee) {
                         "AstExprIndexName" => {
-                            table_key == callee["index"].as_str()
-                                && matches!(tag(&callee["expr"]), "AstExprLocal")
+                            table_key == callee["index"].as_str() && base_ok(&callee["expr"])
                         }
                         "AstExprIndexExpr" => {
                             let index = &callee["index"];
@@ -1121,9 +1178,7 @@ fn precheck_calls<'a>(
                                 "AstExprConstantString" => index["value"].as_str().map(|s| s.to_owned()),
                                 _ => precheck_number(index),
                             };
-                            table_key.is_some()
-                                && key.as_deref() == table_key
-                                && matches!(tag(&callee["expr"]), "AstExprLocal")
+                            table_key.is_some() && key.as_deref() == table_key && base_ok(&callee["expr"])
                         }
                         "AstExprLocal" => {
                             local_at == callee["local"]["location"].as_str()
@@ -1220,12 +1275,50 @@ fn precheck_expected(scope: &Node, call_at: Site) -> Option<String> {
                 continue;
             };
             let side = unwrap(side, false);
-            if is_call(side, call_at) {
+            let matches_value = |expr: &Node| {
+                let expr = unwrap(expr, false);
+                is_call(expr, call_at)
+                    || matches!((var_of(expr), bound.as_deref()), (Some(var), Some(vars)) if var == vars)
+            };
+            if matches_value(side) {
                 single = Some(literal);
-            } else if let (Some(var), Some(vars)) = (var_of(side), bound.as_deref())
-                && var == vars
+            } else if matches!(tag(side), "AstExprBinary")
+                && matches!(side["op"].as_str(), Some("Add" | "Sub"))
             {
-                single = Some(literal);
+                // `(x - C) == K`, `(C + x) == K`, …: solve for x.
+                let (a, b) = (unwrap(&side["left"], false), unwrap(&side["right"], false));
+                let known = precheck_number(other)
+                    .and_then(|text| text.parse::<f64>().ok());
+                let solved = known.and_then(|k| {
+                    let const_of = |expr: &Node| {
+                        precheck_number(expr).and_then(|text| text.parse::<f64>().ok())
+                    };
+                    let value = if matches_value(a) {
+                        let c = const_of(b)?;
+                        if side["op"].as_str() == Some("Add") {
+                            k - c
+                        } else {
+                            k + c
+                        }
+                    } else if matches_value(b) {
+                        let c = const_of(a)?;
+                        if side["op"].as_str() == Some("Add") {
+                            k - c
+                        } else {
+                            c - k
+                        }
+                    } else {
+                        return None;
+                    };
+                    Some(if value == value.trunc() && value.abs() < 9.3e18 {
+                        (value as i64).to_string()
+                    } else {
+                        value.to_string()
+                    })
+                });
+                if let Some(value) = solved {
+                    single = Some(value);
+                }
             } else if tag(side) == "AstExprIndexExpr"
                 && var_of(&side["expr"]) == bound.as_deref().map(Some).unwrap_or(None)
                 && let Some(index) = precheck_number(&side["index"])
@@ -1236,6 +1329,9 @@ fn precheck_expected(scope: &Node, call_at: Site) -> Option<String> {
         }
         true
     });
+    if std::env::var_os("DEOB_PRECHECK_DEBUG").is_some() {
+        eprintln!("[precheck] expected scope={:?} call={call_at:?} bound={bound:?} single={single:?} parts={parts:?}", start(scope));
+    }
     if let Some(single) = single {
         return Some(single);
     }
@@ -1370,23 +1466,19 @@ fn precheck_edits(
                 precheck_shape(func)
             );
         }
-        if !precheck_shape(func) {
+        let strict = precheck_shape(func);
+        if !strict && !precheck_shape_relaxed(func) {
             continue;
         }
         let calls = precheck_calls(root, entry_fn, key.as_deref(), local_at.as_deref(), func);
         if debug {
-            eprintln!("[precheck] calls={}", calls.len());
+            eprintln!("[precheck] calls={} strict={strict}", calls.len());
         }
-        if calls.is_empty() || calls.len() > 8 {
+        if calls.is_empty() || calls.len() > 64 {
             continue;
         }
-        // Called from the entry on the way to the payload. Without a known
-        // entry any call site will do, guarded by the shape checks above.
-        if entry_fn.is_some() && !calls.iter().any(|call| call.in_entry) {
-            continue;
-        }
-        let first = calls.iter().min_by_key(|call| call.at).unwrap();
-        let _ = first;
+        // The expected key from a comparison against the result, in the
+        // function around a call (or anywhere in the script as a fallback).
         let mut expected = None;
         for call in &calls {
             if let Some(scope) = call.enclosing
@@ -1395,7 +1487,25 @@ fn precheck_edits(
                 expected = Some(text);
                 break;
             }
+            if let Some(text) = precheck_expected(root, call.at) {
+                expected = Some(text);
+                break;
+            }
         }
+        if expected.is_none() {
+            // Without comparison evidence only the strict shape is
+            // trusted, called few times from the entry on the way to the
+            // payload (its key then comes from the user). Without a known
+            // entry any call site will do, guarded by the shape checks.
+            if !strict || calls.len() > 8 {
+                continue;
+            }
+            if entry_fn.is_some() && !calls.iter().any(|call| call.in_entry) {
+                continue;
+            }
+        }
+        let first = calls.iter().min_by_key(|call| call.at).unwrap();
+        let _ = first;
         if start(func).is_some() {
             found.push((first.at, func, expected));
         }

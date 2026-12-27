@@ -73,15 +73,40 @@ impl Lifter<'_, '_> {
             .map(|value| self.known_operand(name, value))
             .collect();
         let packed = |value: &Val| matches!(value, Val::List(_));
+        let pure = ["bit32.", "math.", "string.", "utf8."];
+        let pure = name == "tonumber" || pure.iter().any(|library| name.starts_with(library));
         if args.tail.is_some() || values.iter().any(|value| value.is_sym() || packed(value)) {
-            let pure = ["bit32.", "math.", "string.", "utf8."];
-            let pure = name == "tonumber" || pure.iter().any(|library| name.starts_with(library));
             if !pure || args.tail.is_some() || values.iter().any(packed) {
+                if std::env::var_os("DEOB_CALL_DEBUG").is_some() {
+                    eprintln!(
+                        "[call] {name}: pure={pure} tail={:?} args={:?}",
+                        args.tail.as_ref().map(|_| ()),
+                        values.iter().map(val_text).collect::<Vec<_>>()
+                    );
+                }
                 return unsupported(format!("builtin {name} on symbolic values"));
             }
-            return self.defer(name, Multi::new(values));
+            return self.defer(
+                name,
+                Multi {
+                    items: values,
+                    tail: args.tail,
+                },
+            );
         }
-        builtins::call(name, &values)
+        match builtins::call(name, &values) {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                if pure {
+                    // The operands are concrete but of the wrong kind for
+                    // the function (a lost nil, say): leave the call
+                    // standing instead of failing the block.
+                    self.defer(name, Multi::new(values))
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     /// The operand of a library function, as a number if it is known here.

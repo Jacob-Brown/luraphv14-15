@@ -72,6 +72,21 @@ impl Stats {
         self.functions.saturating_sub(self.incomplete + self.failed)
     }
 
+    /// Percentage of functions lifted with all of their code.
+    pub fn share(&self) -> f64 {
+        if self.functions == 0 {
+            return 0.0;
+        }
+        f64::from(self.whole()) * 100.0 / f64::from(self.functions)
+    }
+
+    /// Whether the output may be shown: at least the minimum share of
+    /// functions fully lifted, and valid Luau. Below that the output is
+    /// withheld (see the driver).
+    pub fn presentable(&self) -> bool {
+        !self.invalid && self.share() >= min_complete()
+    }
+
     pub fn verdict(&self) -> Verdict {
         let gaps = self.errors + self.fallbacks + self.constants + self.runtime;
         if self.failed >= self.functions {
@@ -94,6 +109,15 @@ impl Stats {
     }
 }
 
+/// The minimum completeness (percent of functions with all their code)
+/// for a lifted output to be shown. `DEOB_MIN_COMPLETE` overrides.
+pub fn min_complete() -> f64 {
+    env::var("DEOB_MIN_COMPLETE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .map_or(80.0, |value| value.clamp(0.0, 100.0))
+}
+
 fn limit(key: &str, default: u64) -> Duration {
     let millis = env::var(key)
         .ok()
@@ -108,9 +132,14 @@ fn limit(key: &str, default: u64) -> Duration {
 pub fn run(root: &Path, harness: &Harness, config: &Input<'_>) -> Result<Stats> {
     let ast = executable(root, "luau-ast")?;
     let cancel = AtomicBool::new(false);
+    // Bound one lift by twice the capture timeout (the raised-budget retry
+    // in the driver lifts again, so an unbounded 5 minutes per lift made
+    // some files take over ten minutes overall).
+    let hard = limit("DEOB_CANDIDATE_TIMEOUT_MS", 300_000)
+        .min(Duration::from_secs(config.args.timeout.saturating_mul(2).max(30)));
     let deadline = Deadline {
         start: Instant::now(),
-        hard: limit("DEOB_CANDIDATE_TIMEOUT_MS", 300_000),
+        hard,
         cancel: &cancel,
     };
     let mut checkpoint = None;
@@ -176,5 +205,28 @@ mod tests {
             ..Stats::default()
         };
         assert_eq!(nothing.verdict(), Verdict::Failed);
+    }
+
+    #[test]
+    fn share_and_presentable() {
+        let stats = Stats {
+            functions: 4,
+            incomplete: 1,
+            ..Stats::default()
+        };
+        assert_eq!(stats.share(), 75.0);
+        assert!(!stats.presentable());
+        let stats = Stats {
+            functions: 4,
+            ..Stats::default()
+        };
+        assert!(stats.presentable());
+        let invalid = Stats {
+            functions: 4,
+            invalid: true,
+            ..Stats::default()
+        };
+        assert!(!invalid.presentable());
+        assert_eq!(Stats::default().share(), 0.0);
     }
 }

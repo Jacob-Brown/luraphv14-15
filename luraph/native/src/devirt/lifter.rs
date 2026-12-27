@@ -822,6 +822,11 @@ impl<'p, 'f> Lifter<'p, 'f> {
             };
             return Ok(Val::expr(Expr::Index(table, index)));
         }
+        // A nil index reads as nil: the register file is a table, and a
+        // table read at nil is nil (only the store would raise).
+        if matches!(key, Val::Nil) {
+            return Ok(Val::Nil);
+        }
         let Some(n) = key.as_int() else {
             return unsupported(format!("register index {}", val_text(key)));
         };
@@ -829,7 +834,11 @@ impl<'p, 'f> Lifter<'p, 'f> {
             Some(_) if n < 1 && !self.model.v14 => {
                 return unsupported(format!("read below the stack VM's frame (register {n})"));
             }
-            None if n < 0 || (1025..800_000).contains(&n) => {
+            // No upper bound: v15 register files run past 1024 registers
+            // (1265 seen in the wild), so a wide index is as likely a
+            // large frame as garbage; garbage is caught by the walk's
+            // step and path limits instead.
+            None if n < 0 => {
                 return unsupported(format!("corrupt/encrypted register index {n}"));
             }
             _ => {}
@@ -889,6 +898,15 @@ impl<'p, 'f> Lifter<'p, 'f> {
             self.assign(Rc::new(Expr::Index(table, index)), value);
             return Ok(());
         }
+        if matches!(key, Val::Nil) {
+            // A store through an index the walk lost (it read as nil):
+            // keep the value where a later nil read finds it, the way
+            // stores into a nil object are kept, and let the block go on
+            // instead of dying on an index that is only lost here.
+            let bucket = self.unresolved_key(key)?;
+            self.unresolved.insert(bucket, value);
+            return Ok(());
+        }
         let Some(n) = key.as_int() else {
             return unsupported(format!("register store {}", val_text(key)));
         };
@@ -910,7 +928,8 @@ impl<'p, 'f> Lifter<'p, 'f> {
             Some(_) if n < 1 && !self.model.v14 => {
                 return unsupported(format!("store below the stack VM's frame (register {n})"));
             }
-            None if n < 0 || (1025..800_000).contains(&n) => {
+            None if n < 0 => {
+                // See read_register: no upper bound on register indices.
                 return unsupported(format!("corrupt/encrypted register store {n}"));
             }
             _ => {}
@@ -1101,6 +1120,8 @@ impl<'p, 'f> Lifter<'p, 'f> {
                 Rc::new(Expr::NewTable(items))
             }
             Val::OpenUps => Rc::new(Expr::Opaque("open upvalues".into(), "{}".into())),
+            // The caller's register file as a value (as in value_of).
+            Val::Regs => Rc::new(Expr::FrameArg),
             Val::Env => global("_ENV"),
             Val::Builtin(name) => Rc::new(Expr::Global(Rc::clone(name))),
             Val::Func(function) => return self.function(function),
@@ -1121,6 +1142,18 @@ impl<'p, 'f> Lifter<'p, 'f> {
                 return self.as_expr(&result);
             }
             _ => {
+                if std::env::var_os("DEOB_CALL_DEBUG").is_some() {
+                    eprintln!(
+                        "[value_of] {} after {:?}",
+                        val_text(value),
+                        self.out
+                            .iter()
+                            .rev()
+                            .take(3)
+                            .map(|stmt| format!("{stmt:?}"))
+                            .collect::<Vec<_>>()
+                    );
+                }
                 return unsupported(format!("value {} in an expression", val_text(value)));
             }
         })

@@ -43,6 +43,7 @@ fn trace_input<'a>(
     path2d: &'a Value,
     chunks: &'a Chunks,
     path: &'a Path,
+    timeout_secs: u64,
 ) -> TraceInput<'a> {
     TraceInput {
         source,
@@ -50,7 +51,7 @@ fn trace_input<'a>(
         path2d,
         chunks,
         path,
-        timeout: Duration::from_secs(job.args.timeout),
+        timeout: Duration::from_secs(timeout_secs),
         keep: job.args.keep_harness,
     }
 }
@@ -129,6 +130,9 @@ fn enable_last(job: &Job<'_>, skip: &mut Vec<u64>, cfg: &mut Map<String, Value>)
 /// What the output has.
 pub enum Outcome {
     Lifted(lift::Stats),
+    /// Lifted, but below the minimum completeness: the output is withheld
+    /// instead of shown (see `lift::Stats::presentable`).
+    BelowThreshold(lift::Stats),
     /// The text that a loader without a VM runs, and why it does not compile.
     Loaded(Option<String>),
     /// Only what the script does when it runs, and why.
@@ -226,17 +230,32 @@ fn raised_retry(
     harness: &Harness,
     config: &lift::Input<'_>,
     stats: lift::Stats,
+    start: Instant,
 ) -> lift::Stats {
-    if stats.blocks() == 0 || crate::lower::budget_is_tuned() {
+    // A retry lift doubles the time on files whose captures already took
+    // minutes; the first lift's output stands then — unless it would be
+    // withheld as incomplete anyway, in which case the retry is worth it.
+    let presentable = stats.presentable();
+    if (stats.blocks() == 0 && stats.constants == 0 && presentable)
+        || crate::lower::budget_is_tuned()
+        || (presentable && start.elapsed() > Duration::from_secs(180))
+    {
         return stats;
     }
     let Ok(first) = fs::read(&config.dpath) else {
         return stats;
     };
     let blocks = stats.blocks();
+    let detail = if blocks > 0 {
+        format!(
+            "{blocks} block{} not lifted",
+            if blocks == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("only {:.1}% of functions fully lifted", stats.share())
+    };
     crate::ui::warn(&format!(
-        "[*] {blocks} block{} not lifted: lifting again with a copy budget of 20000",
-        if blocks == 1 { "" } else { "s" }
+        "[*] {detail}: lifting again with a copy budget of 20000"
     ));
     crate::lower::raise_budget();
     let again = lift::run(root, harness, config);
@@ -309,7 +328,7 @@ pub fn run(
         progress!("[*] tracing {}...", job.input.display());
         crate::ui::stage("capture", None);
         let mut capture =
-            harness.run(trace_input(job, source, &cfg, &path2d, &Vec::new(), &hpath))?;
+            harness.run(trace_input(job, source, &cfg, &path2d, &Vec::new(), &hpath, args.timeout))?;
         capture.remove_p2d();
         capture.remove_p2d_miss(&path2d_cache);
         capture.take_chunks();
@@ -368,7 +387,10 @@ pub fn run(
         ("full_capture".to_owned(), full_capture.into()),
         ("call_log".to_owned(), full_capture.into()),
         ("call_log_full".to_owned(), full_capture.into()),
-        ("spin".to_owned(), 24.into()),
+        // Idle steps before the watchdog aborts a run: 24M steps of a fat
+        // dispatch loop took seconds to burn through per run, and the dump
+        // (plus the watchdog's own salvaged dump) is complete long before.
+        ("spin".to_owned(), 6.into()),
     ]));
     if let Some(prelude) = prelude {
         base_cfg.insert("prelude".to_owned(), prelude.into());
@@ -392,8 +414,16 @@ pub fn run(
         user_config(&mut cfg, job);
         progress!("[*] tracing {} (run {attempt})...", job.input.display());
         crate::ui::stage("capture", Some(i64::from(attempt)));
+        // The first run only discovers chunks: cap it, since a loader that
+        // spins unwatched would otherwise burn the whole timeout before
+        // the spin_all retry. A cut first run keeps what it reported.
+        let run_timeout = if attempt == 1 {
+            args.timeout.min(60)
+        } else {
+            args.timeout
+        };
         let run = harness.attempt(
-            trace_input(job, &patched, &cfg, &path2d, &chunks, &hpath),
+            trace_input(job, &patched, &cfg, &path2d, &chunks, &hpath, run_timeout),
             None,
         );
         let mut capture = match run {
@@ -435,9 +465,12 @@ pub fn run(
             };
             chunk_paths.push(file);
             let mut hooked = instrument::spin(hooked, job.plugin);
-            if counts_all {
-                hooked = instrument::spin_all(&hooked);
-            }
+            // A VM chunk's dispatch loop head is often not one `spin`
+            // recognizes (state-machine `repeat if ...` loops; `spin` may
+            // arm an unrelated loop and miss the dispatch): arm every loop
+            // of chunks right away, or the chunk spins unwatched until the
+            // wall-clock kill and its proto dump is lost.
+            hooked = instrument::spin_all(&hooked);
             chunks.push((key, hooked));
             added += 1;
         }
@@ -448,6 +481,18 @@ pub fn run(
         }
         if let Some(reason) = cut {
             progress!("[!] run {attempt} did not end: {reason}");
+            // The spin watchdog dumped its protos before the abort was
+            // swallowed and the run spun on to the wall-clock kill: that
+            // dump is liftable, and re-running would only spend another
+            // wall-clock on the same loop.
+            // A first salvage dump can be partial (taken mid-construction):
+            // only trust it once the spin=64 retry also stopped early, or
+            // when no retry time remains.
+            if devirt && added == 0 && capture.dumped_protos() && (counts_all || is_last) {
+                progress!("[*] keeping the protos dumped before the run was stopped");
+                final_capture = Some(capture);
+                break;
+            }
             if !is_last && (added > 0 || !counts_all) {
                 if !counts_all {
                     // The loop is none of the VM's.
@@ -462,7 +507,18 @@ pub fn run(
                 continue;
             }
             if trapped.is_none() && final_capture.is_none() {
-                bail!("{reason}");
+                if devirt && capture.dumped_protos() {
+                    final_capture = Some(capture);
+                    break;
+                }
+                bail!(
+                    "{}",
+                    if reason.trim().is_empty() {
+                        "the run did not end and left nothing usable behind"
+                    } else {
+                        reason.trim()
+                    }
+                );
             }
             progress!("[*] keeping the run before it");
             if trapped.is_some() {
@@ -594,7 +650,7 @@ pub fn run(
                     },
                 };
                 match lift::run(root, harness, &config) {
-                    Ok(stats) => functions = raised_retry(root, harness, &config, stats),
+                    Ok(stats) => functions = raised_retry(root, harness, &config, stats, start),
                     Err(error) => {
                         progress!("[!] devirtualization failed: {error:#}");
                         let nothing = error.downcast_ref::<Nothing>().copied();
@@ -622,6 +678,24 @@ pub fn run(
             if !args.debug {
                 let _ = fs::remove_file(&dpath);
             }
+        } else if !functions.presentable() {
+            // Below the minimum completeness the output is not shown:
+            // it is deleted (kept only as a debug artifact) and the file
+            // reports as failed instead of presenting partial code.
+            let why = if functions.invalid {
+                "the lifted output is not valid Luau".to_owned()
+            } else {
+                format!(
+                    "only {:.1}% of functions were fully lifted (minimum {}%)",
+                    functions.share(),
+                    lift::min_complete()
+                )
+            };
+            progress!("[!] devirtualization incomplete: {why}; output withheld");
+            if !args.debug {
+                let _ = fs::remove_file(&dpath);
+            }
+            return Ok((dpath, Outcome::BelowThreshold(functions)));
         } else {
             let nil_calls = code.matches("(nil)(").count();
             if nil_calls < 50 || nil_calls.saturating_mul(100) < code.split('\n').count() {
