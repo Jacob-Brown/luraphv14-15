@@ -77,9 +77,22 @@ impl Lifter<'_, '_> {
         let pure = name == "tonumber" || pure.iter().any(|library| name.starts_with(library));
         if args.tail.is_some() || values.iter().any(|value| value.is_sym() || packed(value)) {
             if !pure || args.tail.is_some() || values.iter().any(packed) {
+                if std::env::var_os("DEOB_CALL_DEBUG").is_some() {
+                    eprintln!(
+                        "[call] {name}: pure={pure} tail={:?} args={:?}",
+                        args.tail.as_ref().map(|_| ()),
+                        values.iter().map(val_text).collect::<Vec<_>>()
+                    );
+                }
                 return unsupported(format!("builtin {name} on symbolic values"));
             }
-            return self.defer(name, Multi::new(values));
+            return self.defer(
+                name,
+                Multi {
+                    items: values,
+                    tail: args.tail,
+                },
+            );
         }
         match builtins::call(name, &values) {
             Ok(result) => Ok(result),

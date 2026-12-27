@@ -1115,6 +1115,8 @@ impl<'p, 'f> Lifter<'p, 'f> {
                 Rc::new(Expr::NewTable(items))
             }
             Val::OpenUps => Rc::new(Expr::Opaque("open upvalues".into(), "{}".into())),
+            // The caller's register file as a value (as in value_of).
+            Val::Regs => Rc::new(Expr::FrameArg),
             Val::Env => global("_ENV"),
             Val::Builtin(name) => Rc::new(Expr::Global(Rc::clone(name))),
             Val::Func(function) => return self.function(function),
@@ -1135,6 +1137,18 @@ impl<'p, 'f> Lifter<'p, 'f> {
                 return self.as_expr(&result);
             }
             _ => {
+                if std::env::var_os("DEOB_CALL_DEBUG").is_some() {
+                    eprintln!(
+                        "[value_of] {} after {:?}",
+                        val_text(value),
+                        self.out
+                            .iter()
+                            .rev()
+                            .take(3)
+                            .map(|stmt| format!("{stmt:?}"))
+                            .collect::<Vec<_>>()
+                    );
+                }
                 return unsupported(format!("value {} in an expression", val_text(value)));
             }
         })
