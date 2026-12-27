@@ -894,6 +894,15 @@ impl<'p, 'f> Lifter<'p, 'f> {
             self.assign(Rc::new(Expr::Index(table, index)), value);
             return Ok(());
         }
+        if matches!(key, Val::Nil) {
+            // A store through an index the walk lost (it read as nil):
+            // keep the value where a later nil read finds it, the way
+            // stores into a nil object are kept, and let the block go on
+            // instead of dying on an index that is only lost here.
+            let bucket = self.unresolved_key(key)?;
+            self.unresolved.insert(bucket, value);
+            return Ok(());
+        }
         let Some(n) = key.as_int() else {
             return unsupported(format!("register store {}", val_text(key)));
         };

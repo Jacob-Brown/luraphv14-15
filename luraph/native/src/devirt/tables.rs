@@ -121,7 +121,7 @@ impl Lifter<'_, '_> {
         }
     }
 
-    fn unresolved_key(&mut self, key: &Val) -> Run<(Option<Key>, Name)> {
+    pub(super) fn unresolved_key(&mut self, key: &Val) -> Run<(Option<Key>, Name)> {
         if key.is_sym() {
             let key = self.as_expr(key)?;
             return Ok((None, expr_text(&key).into()));
