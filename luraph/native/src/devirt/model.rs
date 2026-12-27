@@ -480,13 +480,48 @@ fn v14_pointer(stat: &'static Stat) -> Option<&'static ast::Local> {
     else {
         return None;
     };
-    let (StatKind::Local(_, values) | StatKind::Assign(_, values)) = &first.kind else {
+    if !fetches(first) {
         return None;
+    }
+    // The fetch leads, the rest are constants (for `local N, h = CODE[pc], K`).
+    let is_const = |expr: &ast::Expr| {
+        let mut at = expr;
+        loop {
+            match &at.kind {
+                Kind::Group(inner) => at = inner,
+                Kind::Nil | Kind::Bool(_) | Kind::Num(_) | Kind::Str(_) => return true,
+                _ => return false,
+            }
+        }
     };
-    let [value] = &values[..] else {
-        return None;
-    };
-    fetches(first).then(|| fetch(value.get()))?
+    match &first.kind {
+        StatKind::Local(vars, values) if vars.len() == values.len() => {
+            let [head, rest @ ..] = &values[..] else {
+                return None;
+            };
+            if rest.iter().all(|value| is_const(value.get())) {
+                fetch(head.get())
+            } else {
+                None
+            }
+        }
+        StatKind::Assign(vars, values) if vars.len() == values.len() => {
+            let pairs: Vec<_> = vars.iter().zip(values.iter()).collect();
+            let [(var, head), rest @ ..] = pairs.as_slice() else {
+                return None;
+            };
+            if rest.iter().all(|(_, value)| is_const(value.get())) {
+                var.get()
+                    .local()
+                    .is_some()
+                    .then(|| fetch(head.get()))
+                    .flatten()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The statement that gives a function a name.
