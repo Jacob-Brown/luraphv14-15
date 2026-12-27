@@ -189,6 +189,9 @@ impl Lifter<'_, '_> {
                         return Ok(());
                     }
                 }
+                if std::env::var_os("DEOB_CONST_DEBUG").is_some() {
+                    eprintln!("[while] limit at {}", stat.at);
+                }
                 return unsupported("while loop limit");
             }
             StatKind::Repeat(condition, body) => {
@@ -435,12 +438,23 @@ impl Lifter<'_, '_> {
                     && let Some((loops, _)) = &self.model.loop_stack
                     && stack == Some(*loops)
                 {
+                    if std::env::var_os("DEOB_CONST_DEBUG").is_some() {
+                        eprintln!("[noloop] index nil loop-stack at {}", node.at);
+                    }
                     return unsupported(NO_LOOP);
                 }
                 if object.is_nil() && !self.model.v14 {
                     return unsupported(format!("index nil @{}", node.at));
                 }
                 let key = self.eval(key, scope)?;
+                if matches!(object, Val::Num(_) | Val::Bool(_) | Val::Str(_))
+                    && std::env::var_os("DEOB_CONST_DEBUG").is_some()
+                {
+                    eprintln!(
+                        "[index] bad at {} object={object:?} key={key:?} node={:?}",
+                        node.at, node.kind
+                    );
+                }
                 return self.index(&object, &key);
             }
             Kind::Field(object, name) => {

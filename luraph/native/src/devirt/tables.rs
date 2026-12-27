@@ -117,7 +117,12 @@ impl Lifter<'_, '_> {
                 let object = self.as_expr(object)?;
                 indexed(object, self.as_expr(key)?)
             }
-            _ => unsupported(format!("index {}", val_text(object))),
+            _ => {
+                if std::env::var_os("DEOB_CONST_DEBUG").is_some() {
+                    eprintln!("[index] object={object:?} key={key:?}");
+                }
+                unsupported(format!("index {}", val_text(object)))
+            }
         }
     }
 
