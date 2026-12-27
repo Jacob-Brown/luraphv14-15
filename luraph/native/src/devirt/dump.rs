@@ -757,7 +757,18 @@ impl<'f> Dump<'f> {
                     };
                     let field = source.functions.get(&key).copied();
                     let field = field.filter(|_| is_object(table, &source.functions));
-                    if let Some(node) = field.or_else(assigned) {
+                    let assigned_hit = assigned();
+                    let hit = field.or(assigned_hit);
+                    if std::env::var_os("DEOB_DEBUG_NATIVES").is_some() {
+                        eprintln!(
+                            "[bind] hit={} field={} assigned={} name={name} key={key:?} tid={:?}",
+                            hit.is_some(),
+                            field.is_some(),
+                            assigned_hit.is_some(),
+                            table.tid
+                        );
+                    }
+                    if let Some(node) = hit {
                         native.node.set(Some(node));
                     }
                 }

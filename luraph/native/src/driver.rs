@@ -511,7 +511,14 @@ pub fn run(
                     final_capture = Some(capture);
                     break;
                 }
-                bail!("{reason}");
+                bail!(
+                    "{}",
+                    if reason.trim().is_empty() {
+                        "the run did not end and left nothing usable behind"
+                    } else {
+                        reason.trim()
+                    }
+                );
             }
             progress!("[*] keeping the run before it");
             if trapped.is_some() {
