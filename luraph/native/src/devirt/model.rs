@@ -1,7 +1,7 @@
 //! The shape of the interpreters in a VM source file: their dispatch loops,
 //! the functions that make them, and the variables that hold VM state.
 
-use super::ast::{self, Any, Decl, Expr, Function, Item, Kind, Loc, Node, Source, Stat, StatKind};
+use super::ast::{self, Any, Decl, Expr, Function, Item, Kind, Loc, Local, Node, Source, Stat, StatKind};
 use super::plain::{self, Factory};
 use super::value::{Key, Map, Numbers, Run, Set, Val, unsupported};
 use crate::lower::{Name, Op, UnOp};
@@ -635,22 +635,33 @@ fn v14_parameters(maker: &'static Function) -> (usize, usize) {
 /// of the functions inside too.
 fn closed_over(maker: &'static Function) -> Vec<(Decl, String)> {
     let own: HashSet<Decl> = maker.own_locals().iter().map(|local| local.decl).collect();
-    let mut found = std::collections::BTreeMap::new();
+    let mut found: std::collections::BTreeMap<(String, Decl), &Local> =
+        std::collections::BTreeMap::new();
     ast::visit_function(maker, &mut |node| {
         if let Any::Expr(expr) = node
             && let Some(local) = expr.local()
             && !own.contains(&local.decl)
         {
-            found.insert(local.at.to_string(), local);
+            found.insert((local.at.to_string(), local.decl), local);
         }
         true
     });
-    let is_unique = |name: &Name| found.values().filter(|local| local.name == *name).count() == 1;
-    let unique = found.values().filter(|local| is_unique(&local.name));
-    (1..)
-        .zip(unique)
-        .map(|(number, local)| (local.decl, format!("__venv{number}")))
-        .collect()
+    if std::env::var_os("DEOB_OUTER_DEBUG").is_some() {
+        for local in found.values() {
+            eprintln!("[found] {} decl={} at={}", local.name, local.decl, local.at);
+        }
+    }
+    // The harness numbers by place in the source, so several declarations
+    // at one place (the reader may give one variable two numbers) share a
+    // number, and free locals that share a name are numbered too.
+    let mut numbers: HashMap<String, usize> = HashMap::default();
+    let mut out = Vec::new();
+    for ((at, decl), _) in &found {
+        let next = numbers.len() + 1;
+        let number = *numbers.entry(at.clone()).or_insert(next);
+        out.push((*decl, format!("__venv{number}")));
+    }
+    out
 }
 
 struct Scan {

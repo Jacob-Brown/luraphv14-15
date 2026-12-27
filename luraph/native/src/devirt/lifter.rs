@@ -382,9 +382,31 @@ impl<'p, 'f> Lifter<'p, 'f> {
         };
         self.making = true;
         let outer = Scope::new(None);
+        static MAKE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dbg_first = std::env::var_os("DEOB_OUTER_DEBUG").is_some()
+            && MAKE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+        if dbg_first {
+            eprintln!(
+                "[outer] make tag={} chain={} closed_over={} outer={} kind={:?}",
+                model.tag,
+                model.chain.len(),
+                model.closed_over.len(),
+                model.outer.len(),
+                model.kind
+            );
+            for (decl, name) in &model.closed_over {
+                eprintln!("[outer]   closed_over decl={decl:?} name={name}");
+            }
+        }
+        let dbg_outer = std::env::var_os("DEOB_OUTER_DEBUG").is_some();
         for (decl, name) in &model.closed_over {
             if let Some(value) = capture.and_then(|capture| capture.get(name)) {
+                if dbg_outer {
+                    eprintln!("[outer] closed_over {name} hit");
+                }
                 outer.declare(*decl, value.clone());
+            } else if dbg_outer {
+                eprintln!("[outer] closed_over {name} MISS (decl {decl:?})");
             }
         }
         if let Some(capture) = capture
@@ -402,6 +424,9 @@ impl<'p, 'f> Lifter<'p, 'f> {
                     if matches!(stat.kind, ast::StatKind::Local(..))
                         && let Err(stop) = self.stat(stat, &outer)
                     {
+                        if dbg_outer {
+                            eprintln!("[outer] chain stat failed: {stop:?}");
+                        }
                         if let Stop::Fatal(_) = stop {
                             return Err(stop);
                         }
@@ -409,10 +434,50 @@ impl<'p, 'f> Lifter<'p, 'f> {
                     }
                 }
             }
+        } else if let Some(_capture) = capture
+            && model.v14
+            && !model.chain.is_empty()
+        {
+            // v14 has no `outer` list, but the closure can still read
+            // locals of the functions around the maker (the chain): run
+            // their declarations so those values are bound too. Any
+            // failure just stops seeding, keeping what bound so far.
+            for function in &model.chain {
+                for stat in &function.body {
+                    if matches!(stat.kind, ast::StatKind::Local(..)) {
+                        if dbg_first {
+                            eprintln!("[outer] v14 chain stat at {:?}", stat.at);
+                        }
+                        if let Err(stop) = self.stat(stat, &outer) {
+                            if dbg_outer {
+                                eprintln!("[outer] v14 chain stat failed: {stop:?}");
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
         }
         let upvalues = Val::Ups(Rc::new(frames.iter().copied().collect()));
         let proto = Val::Table(Rc::clone(&self.proto));
         let args = model.maker_args(&self.state, &proto, &upvalues, capture, numbers);
+        if dbg_first {
+            if let Some(maker) = model.maker {
+                for (arg, value) in maker.args.iter().zip(&args) {
+                    let kind = match value {
+                        Val::Nil => "nil",
+                        Val::Bool(_) => "bool",
+                        Val::Num(_) => "num",
+                        Val::Str(_) => "str",
+                        Val::Table(_) => "table",
+                        Val::Buf(_) => "buf",
+                        Val::Expr(_) => "expr",
+                        _ => "other",
+                    };
+                    eprintln!("[outer]   maker arg {} = {kind}", arg.name);
+                }
+            }
+        }
         let function = Func {
             node: maker,
             env: outer,

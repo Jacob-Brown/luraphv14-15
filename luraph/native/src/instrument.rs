@@ -337,13 +337,10 @@ fn outer_env(maker: &Node) -> Vec<&str> {
     let own = declarations(maker);
     let mut found = used_locals(&maker["body"]);
     found.retain(|key, _| !own.contains_key(key));
-    let totals = counts(&found);
-    let mut unique: BTreeMap<_, _> = BTreeMap::new();
-    for (key, name) in found {
-        if totals.get(name) == Some(&1) {
-            unique.insert(key, name);
-        }
-    }
+    // Keyed by declaration, so several free locals may share a name: the
+    // hook text resolves each name lexically at its own site, and the
+    // model numbers the declarations in the same order.
+    let unique: BTreeMap<_, _> = found.into_iter().collect();
     unique.into_values().collect()
 }
 
