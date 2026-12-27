@@ -776,6 +776,124 @@ impl<'f> Dump<'f> {
         }
     }
 
+    /// Tentative binds for tables the capture names after the maker
+    /// (`__venv1`): that name is not the table's local in the source, so
+    /// the by-name lookup above misses tables the loader fills by index
+    /// assignment. Two guesses, strongest first: when most of a table's
+    /// still-unbound natives sit at keys assigned under one source
+    /// name, strictly ahead of every other name, that name is its
+    /// local; and where exactly one function is assigned at a native's
+    /// key anywhere in the source, it is that key's function. The
+    /// caller lifts with these binds and keeps the result only if it is
+    /// no worse by every measure (see rounds), so a wrong guess costs
+    /// one lift, never the output.
+    pub fn bind_inferred(&self) {
+        for capture in self.captures.borrow().values() {
+            let Ok(model) = self.model_of(capture) else {
+                continue;
+            };
+            let source = &model.source;
+            if source.assigned.is_empty() {
+                continue;
+            }
+            for (_name, value) in capture.iter() {
+                let Val::Table(table) = value else {
+                    continue;
+                };
+                let entries: Vec<(Key, Rc<Native>)> = table
+                    .entries()
+                    .into_iter()
+                    .filter_map(|(key, value)| match value {
+                        Val::Native(native) if native.node.get().is_none() => Some((key, native)),
+                        _ => None,
+                    })
+                    .collect();
+                if entries.len() < 2 {
+                    continue;
+                }
+                let mut counts: HashMap<Rc<[u8]>, usize> = HashMap::default();
+                for (key, _) in &entries {
+                    let mut seen: HashSet<Rc<[u8]>> = HashSet::default();
+                    for (assigned_name, assigned_key) in source.assigned.keys() {
+                        if assigned_key == key && seen.insert(Rc::clone(assigned_name)) {
+                            *counts.entry(Rc::clone(assigned_name)).or_default() += 1;
+                        }
+                    }
+                }
+                let mut ranked: Vec<(&Rc<[u8]>, usize)> =
+                    counts.iter().map(|(n, c)| (n, *c)).collect();
+                ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+                let Some((name, count)) = ranked.first() else {
+                    continue;
+                };
+                let ahead = ranked.get(1).is_none_or(|(_, next)| *next < *count);
+                if *count < 2 || *count * 2 <= entries.len() || !ahead {
+                    continue;
+                }
+                for (key, native) in &entries {
+                    if let Some(node) = source
+                        .assigned
+                        .get(&((*name).clone(), key.clone()))
+                        .copied()
+                    {
+                        if std::env::var_os("DEOB_DEBUG_NATIVES").is_some() {
+                            eprintln!(
+                                "[bind-inferred] {} key={key:?} tid={:?}",
+                                String::from_utf8_lossy(name),
+                                table.tid
+                            );
+                        }
+                        native.node.set(Some(node));
+                    }
+                }
+            }
+        }
+        // Second guess, per native: one function is assigned at this
+        // key anywhere in the source. Unsafe alone (numeric keys
+        // collide across tables), but the caller verifies the lift.
+        for capture in self.captures.borrow().values() {
+            let Ok(model) = self.model_of(capture) else {
+                continue;
+            };
+            let source = &model.source;
+            if source.assigned.is_empty() {
+                continue;
+            }
+            for (_name, value) in capture.iter() {
+                let Val::Table(table) = value else {
+                    continue;
+                };
+                for (key, value) in table.entries() {
+                    let Val::Native(native) = value else {
+                        continue;
+                    };
+                    if native.node.get().is_some() {
+                        continue;
+                    }
+                    let mut found: Option<&'static super::ast::Function> = None;
+                    for ((_, assigned_key), function) in source.assigned.iter() {
+                        if assigned_key == &key {
+                            match found {
+                                None => found = Some(*function),
+                                Some(prev) if std::ptr::eq(prev, *function) => {}
+                                Some(_) => {
+                                    found = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(node) = found {
+                        if std::env::var_os("DEOB_DEBUG_NATIVES").is_some() {
+                            eprintln!("[bind-by-key] key={key:?} tid={:?}", table.tid);
+                        }
+                        native.node.set(Some(node));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn model_of(&self, capture: &Capture) -> Run<&'static Model> {
         let tag = tag_of(capture).unwrap_or_default();
         match self.models.get(&tag) {

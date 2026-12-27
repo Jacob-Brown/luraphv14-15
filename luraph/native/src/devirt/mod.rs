@@ -65,6 +65,9 @@ pub struct Engine {
     v14: bool,
     /// The harness took a part of the script for all of it (see `is_part`).
     from_first: bool,
+    /// Bind natives by inferred table names too (see `Dump::bind_inferred`):
+    /// the trial lift the rounds run after the trusted one.
+    tentative: bool,
 }
 
 /// How much of a v14 lift still looks like Luraph's own start-up code.
@@ -128,7 +131,14 @@ impl Engine {
             memory: Default::default(),
             v14,
             from_first: false,
+            tentative: false,
         })
+    }
+
+    /// Also bind natives whose table's source name is only inferred
+    /// from its keys (see `Dump::bind_inferred`).
+    pub fn set_tentative(&mut self, on: bool) {
+        self.tentative = on;
     }
 
     /// Lifts the script from a capture of it. `patches` are those that the
@@ -156,6 +166,9 @@ impl Engine {
             let fetch = fetch.as_mut().map(|fetch| &mut **fetch as Fetch<'_>);
             let memory = std::mem::take(&mut self.memory.1);
             let mut dump = dump::Dump::read(capture, self.models.clone(), fetch, memory)?;
+            if self.tentative {
+                dump.bind_inferred();
+            }
             if at == 0 {
                 if self.v14 {
                     roots.extend(dump.candidates.iter().take(4).cloned().map(Some));
