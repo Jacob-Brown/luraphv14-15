@@ -7,7 +7,7 @@
 //! capture; this binary has no v15.0/v15.2 code path. Headerless v15
 //! VM files count as v15.1, the shape default, so they belong here.
 
-use luraph_core::detect::{Detected, Plugin, exact_header_version};
+use luraph_core::detect::{Detected, Format, Plugin, exact_header_version};
 use luraph_core::profile::VersionProfile;
 
 pub struct V151;
@@ -15,6 +15,8 @@ pub struct V151;
 impl VersionProfile for V151 {
     const BINARY: &'static str = "luraph151-deobfuscator";
     const VERSION: &'static str = "v15.1";
+    const ALLOW_HEADERLESS: bool = true;
+    const VM_SHAPE: Format = Format::Setmeta;
 
     fn accepts(source: &[u8], detected: &Detected) -> bool {
         if detected.plugin != Plugin::V15 {
@@ -54,6 +56,11 @@ mod tests {
 
     #[test]
     fn accepts_only_v151_and_the_headerless_default() {
+        let spec = V151::spec();
+        assert_eq!(spec.version, "v15.1");
+        assert_eq!(spec.binary, "luraph151-deobfuscator");
+        assert_eq!(spec.allow_headerless, true);
+        assert_eq!(spec.vm_shape, Format::Setmeta);
         assert!(V151::accepts(H151, &detected(Plugin::V15, "v15.1")));
         assert!(V151::accepts(NO_HEADER, &detected(Plugin::V15, "v15.1")));
         assert!(!V151::accepts(H150, &detected(Plugin::V15, "v15.0")));

@@ -27,6 +27,7 @@ pub struct Input<'a> {
     pub ppath: PathBuf,
     pub dpath: PathBuf,
     pub chunk_paths: &'a [PathBuf],
+    pub spec: crate::profile::ProfileSpec,
     pub args: Arguments,
 }
 
@@ -172,8 +173,8 @@ pub fn run(root: &Path, harness: &Harness, config: &Input<'_>) -> Result<Stats> 
     };
     let mut checkpoint = None;
     let result = textpass::deep(|| {
-        let v14 = config.obfuscator.contains("v14");
-        let engine = devirt::Engine::new(&ast, config.source_path, config.chunk_paths, v14)?;
+        let engine =
+            devirt::Engine::new(&ast, config.source_path, config.chunk_paths, config.spec)?;
         rounds::run(harness, &ast, config, engine, &deadline, &mut checkpoint)
     })
     .and_then(|result| result);

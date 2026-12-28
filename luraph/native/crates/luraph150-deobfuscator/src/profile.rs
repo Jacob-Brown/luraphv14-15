@@ -6,7 +6,7 @@
 //! file with any other version's header (or none) is rejected here,
 //! before capture; this binary has no v15.1/v15.2 code path.
 
-use luraph_core::detect::{Detected, Plugin, exact_header_version};
+use luraph_core::detect::{Detected, Format, Plugin, exact_header_version};
 use luraph_core::profile::VersionProfile;
 
 pub struct V150;
@@ -14,6 +14,8 @@ pub struct V150;
 impl VersionProfile for V150 {
     const BINARY: &'static str = "luraph150-deobfuscator";
     const VERSION: &'static str = "v15.0";
+    const ALLOW_HEADERLESS: bool = false;
+    const VM_SHAPE: Format = Format::Setmeta;
 
     fn accepts(source: &[u8], detected: &Detected) -> bool {
         detected.plugin == Plugin::V15
@@ -47,6 +49,11 @@ mod tests {
 
     #[test]
     fn accepts_only_the_v150_header() {
+        let spec = V150::spec();
+        assert_eq!(spec.version, "v15.0");
+        assert_eq!(spec.binary, "luraph150-deobfuscator");
+        assert_eq!(spec.allow_headerless, false);
+        assert_eq!(spec.vm_shape, Format::Setmeta);
         assert!(V150::accepts(H150, &detected(Plugin::V15, "v15.0")));
         assert!(!V150::accepts(H151, &detected(Plugin::V15, "v15.1")));
         assert!(!V150::accepts(H152, &detected(Plugin::V15, "v15.2")));

@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 
-use luraph_core::detect::{Detected, Plugin, exact_header_version};
+use luraph_core::detect::{Detected, Format, Plugin, exact_header_version};
 use luraph_core::profile::VersionProfile;
 
 pub struct V152;
@@ -18,6 +18,8 @@ pub struct V152;
 impl VersionProfile for V152 {
     const BINARY: &'static str = "luraph152-deobfuscator";
     const VERSION: &'static str = "v15.2";
+    const ALLOW_HEADERLESS: bool = false;
+    const VM_SHAPE: Format = Format::Setmeta;
 
     fn accepts(source: &[u8], detected: &Detected) -> bool {
         detected.plugin == Plugin::V15
@@ -58,6 +60,11 @@ mod tests {
 
     #[test]
     fn accepts_only_the_v152_header() {
+        let spec = V152::spec();
+        assert_eq!(spec.version, "v15.2");
+        assert_eq!(spec.binary, "luraph152-deobfuscator");
+        assert_eq!(spec.allow_headerless, false);
+        assert_eq!(spec.vm_shape, Format::Setmeta);
         assert!(V152::accepts(H152, &detected(Plugin::V15, "v15.2")));
         assert!(!V152::accepts(H150, &detected(Plugin::V15, "v15.0")));
         assert!(!V152::accepts(H151, &detected(Plugin::V15, "v15.1")));

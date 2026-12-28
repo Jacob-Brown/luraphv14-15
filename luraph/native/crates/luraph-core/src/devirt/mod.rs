@@ -63,6 +63,7 @@ pub struct Engine {
     /// What the live session told about the capture with this hash.
     memory: (u64, dump::Memory),
     v14: bool,
+    spec: crate::profile::ProfileSpec,
     /// The harness took a part of the script for all of it (see `is_part`).
     from_first: bool,
     /// Bind natives by inferred table names too (see `Dump::bind_inferred`):
@@ -107,16 +108,31 @@ fn scaffold(text: &str) -> usize {
 
 impl Engine {
     /// `chunks` are sources that the script loaded while it ran.
-    pub fn new(parser: &Path, script: &Path, chunks: &[PathBuf], v14: bool) -> Result<Self> {
-        let analyze = |path: &Path| -> Result<_> {
+    /// `spec` is the calling binary's version profile: the main
+    /// script's own loader shape must be the VM object this build
+    /// implements (checked here from the script itself, not from
+    /// detection), and the v14 dialect is derived from that
+    /// expectation. A captured VM of another shape is refused
+    /// however it arrived.
+    pub fn new(
+        parser: &Path,
+        script: &Path,
+        chunks: &[PathBuf],
+        spec: crate::profile::ProfileSpec,
+    ) -> Result<Self> {
+        let v14 = spec.vm_shape == crate::detect::Format::Retmeta;
+        let analyze = |path: &Path, main: bool| -> Result<_> {
             let source = fs::read(path)?;
+            if main {
+                spec.check_observed(crate::detect::format_of(&source))?;
+            }
             let tree = textpass::syntax_tree(parser, path)?;
             let tree = ast::parse(&tree, v14)?;
             Ok(model::analyze(chunk_key(&source), source, tree, v14))
         };
-        let mut models = analyze(script).context("the script")?;
+        let mut models = analyze(script, true).context("the script")?;
         for chunk in chunks {
-            match analyze(chunk) {
+            match analyze(chunk, false) {
                 Ok(more) => models.extend(more),
                 Err(error) => progress!("[!] skipped {}: {error:#}", chunk.display()),
             }
@@ -130,6 +146,7 @@ impl Engine {
             hints: walk::Hints::default(),
             memory: Default::default(),
             v14,
+            spec,
             from_first: false,
             tentative: false,
         })

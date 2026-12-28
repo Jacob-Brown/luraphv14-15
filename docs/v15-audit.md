@@ -135,6 +135,17 @@ guessing.
    pairings rejected (including v14.x), matched files lift (v15.2
    corpus output byte-identical to the pre-split build), 102 tests
    pass (99 engine + profile tests).
+10. **Profile enforcement inside the engine** (`profile::ProfileSpec`):
+    each binary's profile also produces a spec (binary, version,
+    headerless rule, VM-object shape) threaded through `Job` into
+    `driver::run` and the lifter. The driver re-validates header,
+    plugin and shape at capture entry (refusing Generic and foreign
+    VM-object shapes outright); `Engine::new` re-checks the captured
+    main script's observed loader shape and derives the v14 dialect
+    from the spec instead of a caller-supplied bool. Removing the
+    detection gate therefore does not make a mismatch lift. Verified:
+    cross-version rejections unchanged, matched corpus outputs
+    byte-identical, 105 tests pass.
 
 ## Bug / gap list (open)
 

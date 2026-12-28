@@ -319,6 +319,12 @@ pub fn run(
     source_path: &Path,
     source: &[u8],
 ) -> Result<(PathBuf, Outcome)> {
+    // The build's profile is enforced here, at the engine's own entry,
+    // not only by the caller's detection gate: header, plugin and
+    // loader shape must all belong to this build's version however
+    // the file arrived. The lifter re-checks the captured VM's shape
+    // again (Engine::new).
+    job.spec.check_file(source, job.format, job.plugin)?;
     let args = job.args;
     let (path2d_cache, path2d) = capture::cache(job.input)?;
     let hpath = appended(&job.trace, ".harness.luau");
@@ -645,6 +651,7 @@ pub fn run(
                     trace_path: job.trace.clone(),
                     debug: args.debug,
                     obfuscator: job.plugin.label(),
+                    spec: job.spec,
                     patched: &patched,
                     cfg: &cfg,
                     chunks: &chunks,

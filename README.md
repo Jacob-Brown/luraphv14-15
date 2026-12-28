@@ -22,7 +22,11 @@ The build produces three binaries in `luraph/native/target/release/`:
 `luraph152-deobfuscator` (`.exe` on Windows). Each contains only its
 own version's implementation and deobfuscates only that exact Luraph
 version; files of any other version are rejected before capture, and
-there is no all-versions binary. It needs crates.io access for the
+there is no all-versions binary. Detection is not the only barrier:
+the engine re-checks the header, plugin and loader shape against the
+build's profile at capture, and re-checks the captured VM's shape in
+the lifter, so removing the detection gate does not make a mismatch
+lift. It needs crates.io access for the
 first build. Each binary finds its runtime (`runtime/envlog.luau`, the
 bundled `luau`/`luau-ast` executables under `bin/`) without any setup:
 `DEOB_ROOT` if set, else the folder containing the executable (or a

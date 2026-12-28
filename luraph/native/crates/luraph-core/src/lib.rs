@@ -208,6 +208,9 @@ struct Job<'a> {
     plugin: Plugin,
     format: detect::Format,
     version: String,
+    /// The calling binary's version profile, enforced again inside
+    /// the driver and the lifter (see `profile::ProfileSpec`).
+    spec: profile::ProfileSpec,
     trace: PathBuf,
     base: PathBuf,
 }
@@ -395,6 +398,7 @@ fn process_file<P: profile::VersionProfile>(
         plugin,
         format,
         version: version.clone(),
+        spec: P::spec(),
         trace: workdir.path().join(format!("{stem}.deobf.luau")),
         base: workdir.path().join(stem),
     };
