@@ -3,3 +3,6 @@ luraph/native/target/
 luraph/tools/__pycache__/
 *.deobf.luau
 output/
+target/
+.env
+bot/.env
