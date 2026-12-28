@@ -2,6 +2,7 @@
 //! outcomes for every instruction at every state the walk reaches.
 
 use super::ast::Decl;
+use super::facts::{CARRIED, CARRIED_END};
 use super::value::*;
 use crate::lower::{Name, Op, UnOp};
 use std::collections::{BTreeMap, HashSet};
@@ -86,9 +87,25 @@ pub fn mark_written(written: &mut [u64; 4], n: i64) {
     }
 }
 
-/// Whether `e` is exactly a read of a register that no path wrote.
+/// Whether `e` is exactly a read of an ordinary register (not a carried
+/// one) that no path wrote.
 fn unwritten_reg(e: &E, written: &[u64; 4]) -> bool {
-    matches!(&**e, Expr::Reg(reg) if !is_written(written, reg.n))
+    matches!(&**e, Expr::Reg(reg) if (0..256).contains(&reg.n) && !is_written(written, reg.n))
+}
+
+/// Registers a call with the caller's frame leaves written.
+fn apply_frame(frame: &FrameCall, written: &mut [u64; 4]) {
+    match frame {
+        FrameCall::Writes(writes) => {
+            for reg in writes.keys() {
+                mark_written(written, *reg);
+            }
+        }
+        // Its effect on the registers is not known: afterwards any of them
+        // may have been written.
+        FrameCall::Fails => *written = [!0; 4],
+        FrameCall::Unknown | FrameCall::Spares => {}
+    }
 }
 
 /// Whether evaluating `e` must crash because it reads a register that was
@@ -97,7 +114,9 @@ fn unwritten_reg(e: &E, written: &[u64; 4]) -> bool {
 /// deobfuscator's junk analysis (`lph/junk.py::crash`).
 pub fn crashes_on(e: &E, written: &[u64; 4]) -> bool {
     match &**e {
-        Expr::Reg(reg) => !(0..256).contains(&reg.n),
+        Expr::Reg(reg) => {
+            !(0..256).contains(&reg.n) && !(CARRIED..CARRIED_END).contains(&reg.n)
+        }
         Expr::Index(base, _) => {
             unwritten_reg(base, written) || e.parts().iter().any(|p| crashes_on(p, written))
         }
@@ -141,9 +160,11 @@ impl Stmt {
                 }
                 bad
             }
-            Self::Call { func, args, .. } => {
-                crashes_on(func, written)
-                    || args.items.iter().any(|a| crashes_on(a, written))
+            Self::Call { func, args, frame, .. } => {
+                let bad = crashes_on(func, written)
+                    || args.items.iter().any(|a| crashes_on(a, written));
+                apply_frame(frame, written);
+                bad
             }
             Self::SetList { table, values, .. } => {
                 crashes_on(table, written)
@@ -153,12 +174,16 @@ impl Stmt {
         }
     }
 
-    /// The register this statement assigns, if any, marked in `written`.
+    /// The registers this statement writes, marked in `written`.
     pub fn note_write(&self, written: &mut [u64; 4]) {
-        if let Self::Assign { target, .. } = self {
-            if let Expr::Reg(reg) = &**target {
-                mark_written(written, reg.n);
+        match self {
+            Self::Assign { target, .. } => {
+                if let Expr::Reg(reg) = &**target {
+                    mark_written(written, reg.n);
+                }
             }
+            Self::Call { frame, .. } => apply_frame(frame, written),
+            _ => {}
         }
     }
 }

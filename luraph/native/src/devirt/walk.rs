@@ -814,9 +814,20 @@ impl<'a, 'p, 'f> Walk<'a, 'p, 'f> {
         }
         let by_at: HashMap<usize, &Node> = self.nodes.iter().map(|(at, n)| (*at, n)).collect();
 
-        // Written-on-entry set per instruction: union over every path that
-        // reaches it, propagated to a fixpoint along `next` edges.
+        // Entry written-set per instruction: each point's own written-set
+        // fact (everything stored along the path that reached it, frame
+        // calls included), unioned over every path that reaches it and
+        // propagated to a fixpoint along `next` edges.
         let mut entry: HashMap<usize, [u64; 4]> = HashMap::new();
+        for (at, _) in &self.nodes {
+            let mut w = seed;
+            if let Some(Fact::Written(regs)) = self.points[*at].facts.get(&Var::Written) {
+                for reg in regs.iter() {
+                    mark_written(&mut w, *reg);
+                }
+            }
+            entry.insert(*at, w);
+        }
         entry.insert(0, seed);
         let mut queue: VecDeque<usize> = by_at.keys().copied().collect();
         let mut queued: HashSet<usize> = queue.iter().copied().collect();

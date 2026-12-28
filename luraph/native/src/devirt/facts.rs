@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 /// Registers of locals the interpreter keeps between instructions.
 pub const CARRIED: i64 = 800_000;
-const CARRIED_END: i64 = 810_000;
+pub const CARRIED_END: i64 = 810_000;
 /// No string or table is longer.
 const LONGEST: i64 = 1 << 53;
 
