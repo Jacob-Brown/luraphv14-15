@@ -18,7 +18,7 @@ pub struct Config {
     pub control_host: String,
     /// Port for the control website (`CONTROL_PORT`, default `8077`).
     pub control_port: u16,
-    /// Per-job subprocess timeout in seconds (`JOB_TIMEOUT_SECS`, default 180).
+    /// Per-job subprocess timeout in seconds (`JOB_TIMEOUT_SECS`, default 300).
     pub job_timeout_secs: u64,
     /// Max concurrent deobfuscation jobs (`MAX_CONCURRENT`, default 2).
     pub max_concurrent: usize,
@@ -49,7 +49,7 @@ impl Config {
             .unwrap_or(8077);
         let job_timeout_secs = get("JOB_TIMEOUT_SECS")
             .and_then(|v| v.parse().ok())
-            .unwrap_or(180);
+            .unwrap_or(300);
         let max_concurrent = get("MAX_CONCURRENT")
             .and_then(|v| v.parse().ok())
             .unwrap_or(2);

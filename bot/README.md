@@ -51,7 +51,7 @@ with the deobfuscated output (including the Fischer Deobfuscator watermark).
 | `LURAPH_BIN` | auto-detect | Path to `luraph-deob` |
 | `DEOBFUSCATORS_JSON` | `deobfuscators.json` | Backend registry file |
 | `CONTROL_HOST` / `CONTROL_PORT` | `0.0.0.0` / `8077` | Control website bind |
-| `JOB_TIMEOUT_SECS` | `180` | Per-job subprocess timeout |
+| `JOB_TIMEOUT_SECS` | `300` | Per-job subprocess timeout |
 | `MAX_CONCURRENT` | `2` | Concurrent deobfuscation jobs |
 | `AUTO_DEOBF` | `true` | Auto-process `.lua` attachments |
 | `DEFAULT_BACKEND` | `luraph` | Backend used when none is named |
