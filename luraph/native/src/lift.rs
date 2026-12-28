@@ -51,6 +51,15 @@ pub struct Stats {
     pub runtime: u32,
     /// The output does not parse.
     pub invalid: bool,
+    /// Closures found in the output (functions and anonymous functions).
+    pub closures: u32,
+    /// Loops found in the output (numeric `for`, `while`, `repeat`).
+    pub loops: u32,
+    /// Branches found in the output (`if`/`elseif`/`else`).
+    pub branches: u32,
+    /// Places marked with `error("devirt: ...")` for code that was not
+    /// lifted (counted from the output itself, not just predicted counts).
+    pub stubbed: u32,
 }
 
 /// How much of the script the output has.
@@ -88,7 +97,8 @@ impl Stats {
     }
 
     pub fn verdict(&self) -> Verdict {
-        let gaps = self.errors + self.fallbacks + self.constants + self.runtime;
+        let gaps =
+            self.errors + self.fallbacks + self.constants + self.runtime + self.stubbed;
         if self.failed >= self.functions {
             Verdict::Failed
         } else if gaps > 0 || self.invalid {
@@ -103,8 +113,26 @@ impl Stats {
         let code = fs::read_to_string(output)?;
         self.constants = code.matches("--[[ constant not decoded ]]").count() as u32;
         self.runtime = code.matches("local function luraph_runtime").count() as u32;
-        self.invalid = textpass::syntax_tree(ast, output)
-            .is_err_and(|error| error.to_string().starts_with(textpass::INVALID));
+        // Counted from the output itself: every place code was not
+        // lifted carries an `error("devirt: ...")` marker.
+        self.stubbed = code.matches("error(\"devirt:").count() as u32;
+        match textpass::syntax_tree(ast, output) {
+            Ok(json) => {
+                let text = String::from_utf8_lossy(&json);
+                let count = |needle: &str| text.matches(needle).count() as u32;
+                // AstExprFunction covers functions and anonymous
+                // closures; AstStatLocalFunction the named ones.
+                self.closures = count("\"AstStatLocalFunction\"") + count("\"AstExprFunction\"");
+                self.loops = count("\"AstStatFor\"")
+                    + count("\"AstStatWhile\"")
+                    + count("\"AstStatRepeat\"")
+                    + count("\"AstStatForIn\"");
+                self.branches = count("\"AstStatIf\"");
+            }
+            Err(error) => {
+                self.invalid = error.to_string().starts_with(textpass::INVALID);
+            }
+        }
         Ok(())
     }
 }

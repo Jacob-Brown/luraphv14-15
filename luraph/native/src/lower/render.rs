@@ -230,6 +230,16 @@ impl<'a> Renderer<'a> {
     }
 
     fn call(&mut self, function: &E, args: &Multi) -> String {
+        // `LPH_CRASH` is an obfuscator macro, not a runtime global, and
+        // the output never defines it: a lifted call to it would fail as
+        // a nil-call whose behaviour depends on the environment. It
+        // means "crash now", so render exactly that. (The name is
+        // Luraph-reserved, so no user function is shadowed.)
+        if let Expr::Global(name) = &**function
+            && &**name == "LPH_CRASH"
+        {
+            return "error(\"LPH_CRASH\")".to_owned();
+        }
         if let Expr::Index(object, key) = &**function
             && let Some(name) = field(key)
             && let Some(first) = args.items.first()
@@ -405,7 +415,11 @@ impl<'a> Renderer<'a> {
                 }
                 _ => "return".to_owned(),
             },
-            Stmt::Crash => "LPH_CRASH()".to_owned(),
+            // The VM's deliberate crash tail. Rendered as a plain error()
+            // rather than a call to the `LPH_CRASH` macro name, which is
+            // not defined in the output: the crash must happen wherever
+            // the output runs, not depend on an undefined global.
+            Stmt::Crash => "error(\"LPH_CRASH\")".to_owned(),
             Stmt::Error(message) => {
                 let message = message.replace('\\', "\\\\").replace('"', "'");
                 format!("error(\"devirt: {message}\")")

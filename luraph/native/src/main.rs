@@ -436,6 +436,10 @@ fn process_file(
         "failed": stats.map(|stats| stats.failed),
         "unlifted": stats.map(|stats| stats.blocks()),
         "constants": stats.map(|stats| stats.constants),
+        "stubbed": stats.map(|stats| stats.stubbed),
+        "closures": stats.map(|stats| stats.closures),
+        "loops": stats.map(|stats| stats.loops),
+        "branches": stats.map(|stats| stats.branches),
         "invalid": match &outcome {
             Outcome::Loaded(error) => error.is_some(),
             _ => stats.is_some_and(|stats| stats.invalid),
@@ -543,6 +547,12 @@ fn gaps(stats: &lift::Stats) -> Vec<String> {
         lines.push(format!(
             "Luraph Runtime Functions Not Lifted: {}",
             stats.runtime
+        ));
+    }
+    if stats.stubbed > 0 {
+        lines.push(format!(
+            "Blocks Marked Not Lifted In Output: {}",
+            stats.stubbed
         ));
     }
     if stats.invalid {

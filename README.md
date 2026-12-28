@@ -89,3 +89,24 @@ themselves from `.strings.txt`. Lifted output still contains clearly
 marked placeholders where lifting stopped: `error("devirt: ...")` for
 unlifted blocks and `luraph_runtimeN(...)` stubs for the VM object's
 own decryptor helpers that no captured table entry names.
+
+## Diagnostics
+
+The `--json` done event reports, besides the verdict: functions wholly
+lifted / incomplete / failed, unlifted blocks, undecoded constants,
+`error("devirt: ...")` stubs actually present in the emitted text
+(`stubbed`), and Luau-AST counts of closures, loops and branches in the
+output. A "Complete" verdict requires zero of every gap counter and
+valid syntax; anything short is reported with the exact counts (see
+`gaps()` in `luraph/native/src/main.rs`).
+
+## v15 audit, compatibility and regression suite
+
+- `docs/v15-compatibility.md` — feature × version matrix (VM types,
+  presets, settings, macros) with per-feature support status.
+- `docs/v15-audit.md` — pipeline audit findings, why some outputs fail
+  to execute, open bug list, and the fresh 41-file v15 corpus results.
+- `regression/` — corpus regression + behaviour harness
+  (`regression.py`, `stub_env.lua`) with the golden baseline
+  `regression/baseline-v15.json`. Run after rebuilding:
+  `python3 regression/regression.py --baseline regression/baseline-v15.json`.
