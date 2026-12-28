@@ -1465,7 +1465,13 @@ fn precheck_expected(scope: &Node, call_at: Site) -> Option<String> {
         }
         true
     });
-    let mut single: Option<String> = None;
+    // Numeric and string evidence are tracked separately, first one of
+    // each kind wins: with both present (a numeric key comparison plus
+    // an unrelated string guard on the same value), the numeric key is
+    // authoritative — docs define expected keys as numbers, and a stray
+    // string comparison must not override the real key.
+    let mut single_number: Option<String> = None;
+    let mut single_string: Option<String> = None;
     let mut parts: Vec<(i64, String)> = Vec::new();
     visit(scope, &mut |node| {
         if tag(node) != "AstExprBinary"
@@ -1493,7 +1499,11 @@ fn precheck_expected(scope: &Node, call_at: Site) -> Option<String> {
                     || matches!((var_of(expr), bound.as_deref()), (Some(var), Some(vars)) if var == vars)
             };
             if matches_value(side) {
-                single = Some(literal);
+                if is_string {
+                    single_string.get_or_insert(literal);
+                } else {
+                    single_number.get_or_insert(literal);
+                }
             } else if !is_string
                 && matches!(tag(side), "AstExprBinary")
                 && matches!(side["op"].as_str(), Some("Add" | "Sub"))
@@ -1530,7 +1540,7 @@ fn precheck_expected(scope: &Node, call_at: Site) -> Option<String> {
                     })
                 });
                 if let Some(value) = solved {
-                    single = Some(value);
+                    single_number.get_or_insert(value);
                 }
             } else if !is_string
                 && tag(side) == "AstExprIndexExpr"
@@ -1543,6 +1553,7 @@ fn precheck_expected(scope: &Node, call_at: Site) -> Option<String> {
         }
         true
     });
+    let single = single_number.or(single_string);
     if std::env::var_os("DEOB_PRECHECK_DEBUG").is_some() {
         eprintln!("[precheck] expected scope={:?} call={call_at:?} bound={bound:?} single={single:?} parts={parts:?}", start(scope));
     }
@@ -1660,6 +1671,36 @@ fn precheck_edits(
                 }
             }
         }
+        // Local functions anywhere (a check defined inside the entry
+        // function is still a candidate; shape/call/evidence gates
+        // below keep ordinary helpers out).
+        if tag(node) == "AstStatLocalFunction" && tag(&node["func"]) == "AstExprFunction" {
+            consider(
+                &node["func"],
+                None,
+                node["name"]["location"].as_str().map(str::to_owned),
+                entry_fn,
+                &mut candidates,
+                &mut seen,
+            );
+        }
+        if tag(node) == "AstStatLocal" {
+            for (var, value) in array(node, "vars")
+                .iter()
+                .zip(array(node, "values").iter())
+            {
+                if tag(value) == "AstExprFunction" {
+                    consider(
+                        value,
+                        None,
+                        var["location"].as_str().map(str::to_owned),
+                        entry_fn,
+                        &mut candidates,
+                        &mut seen,
+                    );
+                }
+            }
+        }
         true
     });
     if std::env::var_os("DEOB_PRECHECK_DEBUG").is_some() {
@@ -1707,14 +1748,22 @@ fn precheck_edits(
             }
         }
         if expected.is_none() {
-            // Without comparison evidence only the strict shape is
-            // trusted, called few times from the entry on the way to the
-            // payload (its key then comes from the user). Without a known
-            // entry any call site will do, guarded by the shape checks.
-            if !strict || calls.len() > 8 {
+            // Without comparison evidence the key comes from the user.
+            // The strict shape is trusted anywhere; the relaxed shape
+            // (environment read through a table) only when the known
+            // entry calls it on the way to the payload — a loader whose
+            // check result feeds decryption directly writes no
+            // comparison, and helpers that merely look check-like must
+            // not be patched on a guess. Without a known entry, only
+            // the strict shape is trusted.
+            if calls.len() > 8 {
                 continue;
             }
-            if entry_fn.is_some() && !calls.iter().any(|call| call.in_entry) {
+            if entry_fn.is_some() {
+                if !calls.iter().any(|call| call.in_entry) {
+                    continue;
+                }
+            } else if !strict {
                 continue;
             }
         }
@@ -2038,5 +2087,48 @@ mod precheck_tests {
             "list": [{"type": "AstExprConstantString", "value": "no", "location": "0,11 - 0,15"}],
         }]));
         assert!(!precheck_shape(&with_arg));
+    }
+
+    #[test]
+    fn expected_key_prefers_numbers_over_string_guards() {
+        // `local k = check()` at column 10, compared against a string
+        // guard and a numeric key, in both orders: the numeric key is
+        // authoritative either way.
+        let local_k = json!({"type": "AstExprLocal",
+            "local": {"type": "AstLocal", "name": "k", "location": "0,6 - 0,7"},
+            "location": "0,21 - 0,22"});
+        let call = json!({"type": "AstExprCall", "location": "0,10 - 0,18",
+            "func": {"type": "AstExprGlobal", "global": "check", "location": "0,10 - 0,15"},
+            "args": []});
+        let bind = json!({"type": "AstStatLocal", "location": "0,0 - 0,20",
+            "vars": [{"type": "AstLocal", "name": "k", "location": "0,6 - 0,7"}],
+            "values": [call]});
+        let compare = |right: serde_json::Value| {
+            json!({"type": "AstStatExpr", "location": "0,21 - 0,40",
+                "expr": {"type": "AstExprBinary", "op": "CompareEq", "location": "0,21 - 0,40",
+                    "left": local_k, "right": right}})
+        };
+        let string_guard = compare(json!({"type": "AstExprConstantString",
+            "value": "swPgo", "location": "0,26 - 0,33"}));
+        let numeric_key = compare(json!({"type": "AstExprConstantNumber",
+            "value": 305419896, "location": "0,26 - 0,35"}));
+        for statements in [
+            vec![bind.clone(), string_guard.clone(), numeric_key.clone()],
+            vec![bind.clone(), numeric_key.clone(), string_guard.clone()],
+        ] {
+            let scope: Node = json!({"type": "AstStatBlock", "location": "0,0 - 0,100",
+                "body": statements});
+            assert_eq!(
+                precheck_expected(&scope, (0, 10)).as_deref(),
+                Some("305419896")
+            );
+        }
+        // String-only evidence still recovers, as a quoted literal.
+        let scope: Node = json!({"type": "AstStatBlock", "location": "0,0 - 0,100",
+            "body": [bind, string_guard]});
+        assert_eq!(
+            precheck_expected(&scope, (0, 10)).as_deref(),
+            Some("\"swPgo\"")
+        );
     }
 }

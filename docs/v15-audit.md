@@ -101,6 +101,17 @@ guessing.
 6. **One-command build**: `luraph/native/rust-toolchain.toml` pins Rust
    1.88 so rustup auto-selects it; `cargo build --release` in
    `luraph/native/` is now the whole build story (README updated).
+7. **Precheck detection hardening** (`instrument.rs`), for loaders whose
+   check never gets patched: local-function candidates are now collected
+   anywhere in the loader (not just table items / top level); the relaxed
+   shape (environment read through a table) is trusted with a
+   user-supplied key when the known entry calls it — the documented
+   pattern writes no comparison in the loader, so requiring comparison
+   evidence meant such checks were never patched; and numeric vs string
+   comparison evidence is tracked separately with numeric authoritative
+   (a stray string guard must not override the real numeric key).
+   Verified on synthetic loaders (direct, relaxed/no-comparison, and
+   mixed-evidence shapes); 99 unit tests pass.
 
 ## Bug / gap list (open)
 
