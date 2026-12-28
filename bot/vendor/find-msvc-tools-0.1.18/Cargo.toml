@@ -1,8 +1,0 @@
-[package]
-name = "find-msvc-tools"
-version = "0.1.18"
-edition = "2021"
-description = "Find windows-specific tools, read MSVC versions from the registry and from COM interfaces"
-documentation = "https://docs.rs/find-msvc-tools"
-
-[lints]

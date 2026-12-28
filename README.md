@@ -27,6 +27,13 @@ folder — so dropping the exe next to the project's `bin/` folder just
 works. Set `DEOB_ROOT` to the `luraph/` directory only when running a
 copy of the exe from somewhere unrelated.
 
+The same command also builds three single-version binaries next to it:
+`luraph150-deobfuscator`, `luraph151-deobfuscator` and
+`luraph152-deobfuscator`. Each accepts only files detected as exactly
+that Luraph version (v15.0, v15.1 or v15.2) and rejects everything else
+without writing output; `luraph-deob` remains the build that handles
+every supported version.
+
 ## Usage
 
 ```sh

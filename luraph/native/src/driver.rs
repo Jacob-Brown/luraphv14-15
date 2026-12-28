@@ -617,7 +617,12 @@ pub fn run(
                     && !selection_override
                     && let Some(output) = walk::lift(&programs, &protos)
                 {
-                    if has_lifted_code(&output) {
+                    // A walk that timed out on a function still emits
+                    // non-empty text (the stub plus scaffolding): never
+                    // let that shadow the full lifter, which recovers
+                    // the whole script.
+                    let timed_out = output.contains("the walk of this function took too long");
+                    if has_lifted_code(&output) && !timed_out {
                         fs::write(&dpath, output)?;
                         progress!(
                             "[*] native Walk: 1 functions, 0 unlifted blocks, 0 unstructured jumps"
@@ -628,7 +633,11 @@ pub fn run(
                         };
                         return Ok((dpath, Outcome::Lifted(stats)));
                     }
-                    progress!("[!] native Walk recovered no code; trying the full lifter");
+                    if timed_out {
+                        progress!("[!] native Walk timed out; trying the full lifter");
+                    } else {
+                        progress!("[!] native Walk recovered no code; trying the full lifter");
+                    }
                 }
                 let run_text = trace::contract(&result.body);
                 let config = lift::Input {

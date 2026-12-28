@@ -8,3 +8,4 @@ target/
 bot/.env
 
 regression/output/
+luraph/native/.cargo/

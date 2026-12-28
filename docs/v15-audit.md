@@ -112,6 +112,17 @@ guessing.
    (a stray string guard must not override the real numeric key).
    Verified on synthetic loaders (direct, relaxed/no-comparison, and
    mixed-evidence shapes); 99 unit tests pass.
+8. **Timed-out native Walk no longer accepted as a lift** (`driver.rs`):
+   the fast walk path emits non-empty text even when its walk of a
+   function times out (an `error("devirt: …")` stub plus scaffolding),
+   and non-empty text alone satisfied the acceptance check — so files
+   whose walk timed out were reported as lifted with a 1-function stub
+   shell instead of falling through to the full lifter. Walk output
+   containing the timeout marker is now rejected and the full lifter
+   runs. Verified on `6a35e905` (v15.1): previously 1 function / 1
+   unlifted block, now the full 39-function lift (9 functions still
+   incomplete there — 16 blocks bound to never-executed encrypted
+   constants, which remain reported, not invented).
 
 ## Bug / gap list (open)
 
@@ -188,8 +199,10 @@ lift internally, but the presentable gate (`DEOB_MIN_COMPLETE`, default
 than the partial output. The `--json` event still reports the counts.
  surfacing the partial file (e.g. `.partial` written alongside, or an
 opt-in flag) would preserve more value without weakening the gate's
-"don't present junk as done" intent. Not changed here: it alters bot/CLI
+"don't present junk as done" intent. Not changed here: it alters CLI
 contracts and should be a deliberate decision, recorded as an open item.
+(The Discord bot that also consumed these results has since been
+removed from the repo.)
 
 ## Unsupported features (summary)
 

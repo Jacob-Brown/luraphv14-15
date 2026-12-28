@@ -1,8 +1,0 @@
-[
-  {
-    "name": "luraph",
-    "bin": "luraph-deob",
-    "args": ["{input}", "-o", "{output}"],
-    "output_suffix": ".deobfuscated.lua"
-  }
-]
