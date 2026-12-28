@@ -1,3 +1,0 @@
-simdutf8::implementation::aarch64::validate_utf8_basic_neon
-simdutf8::implementation::aarch64::validate_utf8_compat_neon
-simdutf8::implementation::helpers::get_compat_error

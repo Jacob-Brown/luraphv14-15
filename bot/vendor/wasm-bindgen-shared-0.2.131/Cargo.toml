@@ -1,7 +1,0 @@
-[package]
-name = "wasm-bindgen-shared"
-version = "0.2.131"
-edition = "2021"
-
-[dependencies]
-unicode-ident = { version = "^1.0.5" }
