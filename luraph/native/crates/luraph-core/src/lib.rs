@@ -11,7 +11,7 @@ mod capture;
 mod constant_dump;
 mod data;
 mod dataflow;
-mod detect;
+pub mod detect;
 mod devirt;
 mod dominators;
 mod driver;
@@ -24,12 +24,12 @@ mod lift;
 mod lower;
 mod names;
 mod process;
+pub mod profile;
 mod reason;
 mod rounds;
 mod textpass;
 mod trace;
 mod ui;
-mod unformat;
 mod walk;
 
 use anyhow::{Context, Result, bail};
@@ -46,7 +46,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: luraph-deob <file.lua | folder> [...] [-o <output.lua>] [--detect | --no-devirt] [--debug] [--verbose] [--json] [--precheck-key <n>]...";
+fn usage<P: profile::VersionProfile>() -> String {
+    format!(
+        "Usage: {} <file.lua | folder> [...] [-o <output.lua>] [--detect | --no-devirt] [--debug] [--verbose] [--json] [--precheck-key <n>]...",
+        P::BINARY
+    )
+}
 
 #[derive(Clone)]
 pub struct Args {
@@ -73,10 +78,6 @@ pub struct Args {
     input_text: Option<String>,
     prelude: Option<PathBuf>,
     config: Option<Map<String, Value>>,
-    /// Version lock for the single-version binaries
-    /// (`luraph150-deobfuscator` etc.): when set, only files whose
-    /// detected version is exactly this (`"v15.0"`) are deobfuscated.
-    only: Option<&'static str>,
 }
 
 impl Default for Args {
@@ -105,7 +106,6 @@ impl Default for Args {
             input_text: None,
             prelude: None,
             config: None,
-            only: None,
         }
     }
 }
@@ -319,7 +319,7 @@ fn publish_artifacts(job: &Job<'_>, dir: &Path, output: &Path, base: &Path) -> R
 
 /// Processes one file. True when an output was written for it (lifted,
 /// loaded text, or a trace); false when it was withheld as incomplete.
-fn process_file(
+fn process_file<P: profile::VersionProfile>(
     input: &Path,
     args: &Args,
     root: &Path,
@@ -359,12 +359,14 @@ fn process_file(
     if plugin == Plugin::Luarmor {
         bail!("Luarmor whitelist loader detected. This CLI supports detection of this format.");
     }
-    if let Some(only) = args.only
-        && (plugin != Plugin::V15 || version != only)
-    {
+    if !P::accepts(&raw, &detected) {
         bail!(
-            "this build only deobfuscates Luraph {only} files; this file is {version} \
-             (use the matching single-version build, or luraph-deob for any version)"
+            "this build ({}) only deobfuscates Luraph {} files; this file is {} \
+             (each Luraph version has its own build: luraph150-deobfuscator / \
+             luraph151-deobfuscator / luraph152-deobfuscator)",
+            P::BINARY,
+            P::VERSION,
+            version
         );
     }
 
@@ -397,12 +399,10 @@ fn process_file(
         base: workdir.path().join(stem),
     };
     let result = (|| {
-        let mut source = detect::restore_header(&raw);
-        if matches!(plugin, Plugin::V14 | Plugin::V15)
-            && let Some(joined) = unformat::one_line(&source)
-        {
+        let restored = detect::restore_header(&raw);
+        let source = P::normalize(restored.clone());
+        if source != restored {
             progress!("[*] the script was reformatted: its code goes back on one line");
-            source = Cow::Owned(joined);
         }
         let fixed_path = job.path(".src.lua");
         let mut source_path = input;
@@ -620,19 +620,18 @@ fn project_root() -> Result<PathBuf> {
         )
 }
 
-fn main_impl(only: Option<&'static str>) -> Result<u8> {
+fn main_impl<P: profile::VersionProfile>() -> Result<u8> {
     let mut args = Args::parse(env::args_os().skip(1))?;
-    args.only = only;
     ui::set_json(args.json);
     ui::set_verbose(
         args.verbose || env::var_os("DEOB_VERBOSE").is_some_and(|value| !value.is_empty()),
     );
     if args.help || args.inputs.is_empty() {
         if args.help {
-            println!("{USAGE}");
+            println!("{}", usage::<P>());
             return Ok(0);
         }
-        eprintln!("{USAGE}");
+        eprintln!("{}", usage::<P>());
         return Ok(2);
     }
     let inputs = inputs(&args.inputs)?;
@@ -692,7 +691,7 @@ fn main_impl(only: Option<&'static str>) -> Result<u8> {
                         if !ui::verbose() {
                             eprintln!("{}", ui::paint(&name, ui::GRAY));
                         }
-                        match process_file(input, args, root, &mut harness) {
+                        match process_file::<P>(input, args, root, &mut harness) {
                             Ok(true) => {
                                 done.fetch_add(1, Ordering::Relaxed);
                             }
@@ -716,7 +715,7 @@ fn main_impl(only: Option<&'static str>) -> Result<u8> {
             if several && !ui::verbose() {
                 eprintln!("{}", ui::paint(&name, ui::GRAY));
             }
-            match process_file(input, &args, &root, &mut harness) {
+            match process_file::<P>(input, &args, &root, &mut harness) {
                 Ok(true) => succeeded += 1,
                 Ok(false) => {}
                 Err(error) => {
@@ -735,14 +734,15 @@ fn main_impl(only: Option<&'static str>) -> Result<u8> {
     Ok(u8::from(succeeded == 0))
 }
 
-/// Entry point shared by every binary in this package. `only` locks the
-/// binary to one Luraph version (the single-version builds); `None` is
-/// the unrestricted `luraph-deob`.
-pub fn entry(only: Option<&'static str>) -> ExitCode {
+/// Entry point for the version binaries. `P` is the calling binary's
+/// own implementation profile (see the `profile` module): its version
+/// detection and preprocessing code lives in that binary's crate, and
+/// the shared engine here only ever runs with that one version.
+pub fn entry<P: profile::VersionProfile>() -> ExitCode {
     // The Luau parser can return deeply nested ASTs on heavily flattened inputs.
     let worker = std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || main_impl(only));
+        .spawn(|| main_impl::<P>());
     match worker.and_then(|worker| {
         worker
             .join()

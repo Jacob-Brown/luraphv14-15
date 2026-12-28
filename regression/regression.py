@@ -43,9 +43,24 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.environ.get(
-    "LURAPH_BIN", os.path.join(ROOT, "luraph/native/target/release/luraph-deob")
-)
+BIN = os.environ.get("LURAPH_BIN")  # forces one binary for every version
+
+
+def bin_for(path):
+    """The single-version binary matching the file's corpus folder."""
+    if BIN:
+        return BIN
+    parts = set(path.replace("\\", "/").split("/"))
+    for folder, name in (
+        ("v15.0", "luraph150-deobfuscator"),
+        ("v15.1", "luraph151-deobfuscator"),
+        ("v15.2", "luraph152-deobfuscator"),
+    ):
+        if folder in parts:
+            exe = name + (".exe" if os.name == "nt" else "")
+            return os.path.join(ROOT, "luraph/native/target/release", exe)
+    exe = "luraph151-deobfuscator" + (".exe" if os.name == "nt" else "")
+    return os.path.join(ROOT, "luraph/native/target/release", exe)
 LURAPH_DIR = os.environ.get("DEOB_ROOT", os.path.join(ROOT, "luraph"))
 LUAU = os.path.join(LURAPH_DIR, "bin/linux-x86_64/luau")
 LUAU_AST = os.path.join(LURAPH_DIR, "bin/linux-x86_64/luau-ast")
@@ -176,7 +191,7 @@ def lift_one(path, args):
     rec = {"file": base, "version": version_of(path), "path": path}
     t0 = time.time()
     try:
-        r = subprocess.run([BIN, path, "-o", out, "--json"],
+        r = subprocess.run([bin_for(path), path, "-o", out, "--json"],
                            capture_output=True, text=True, errors="replace",
                            timeout=args.timeout, env=ENV)
         rc, so, se = r.returncode, r.stdout, r.stderr

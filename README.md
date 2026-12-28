@@ -17,9 +17,13 @@ cd luraph/native
 cargo build --release
 ```
 
-The binary is `luraph/native/target/release/luraph-deob`
-(`luraph-deob.exe` on Windows). It needs crates.io access for the first
-build. To run it, it finds its runtime (`runtime/envlog.luau`, the
+The build produces three binaries in `luraph/native/target/release/`:
+`luraph150-deobfuscator`, `luraph151-deobfuscator` and
+`luraph152-deobfuscator` (`.exe` on Windows). Each contains only its
+own version's implementation and deobfuscates only that exact Luraph
+version; files of any other version are rejected before capture, and
+there is no all-versions binary. It needs crates.io access for the
+first build. Each binary finds its runtime (`runtime/envlog.luau`, the
 bundled `luau`/`luau-ast` executables under `bin/`) without any setup:
 `DEOB_ROOT` if set, else the folder containing the executable (or a
 parent folder) when that folder holds `runtime/envlog.luau` or a `bin/`
@@ -27,17 +31,14 @@ folder — so dropping the exe next to the project's `bin/` folder just
 works. Set `DEOB_ROOT` to the `luraph/` directory only when running a
 copy of the exe from somewhere unrelated.
 
-The same command also builds three single-version binaries next to it:
-`luraph150-deobfuscator`, `luraph151-deobfuscator` and
-`luraph152-deobfuscator`. Each accepts only files detected as exactly
-that Luraph version (v15.0, v15.1 or v15.2) and rejects everything else
-without writing output; `luraph-deob` remains the build that handles
-every supported version.
+Pick the binary that matches the file's version (`--detect` on any of
+them prints it). Headerless v15 VM files count as v15.1, so they
+belong to `luraph151-deobfuscator`.
 
 ## Usage
 
 ```sh
-luraph-deob <file.lua | folder> [...] [-o <output.lua>]
+luraph150-deobfuscator <file.lua | folder> [...] [-o <output.lua>]
             [--detect] [--debug] [--verbose] [--json] [--no-devirt]
             [--precheck-key <n>]...
 ```
@@ -57,23 +58,17 @@ luraph-deob <file.lua | folder> [...] [-o <output.lua>]
 
 ## Supported input
 
-- **Luraph v14.7–v14.9**, both loader shapes: the classic loadstring
-  wrapper and the `return({...}):entry()` VM object. The v14 lifter now
-  handles symbolic-bound loops, symbolic register indexing, open
-  upvalue boxes and the other shapes these versions emit; blocks that
-  still cannot be lifted are marked `error("devirt: ...")` in place
-  instead of failing the whole function.
-- **Luraph v15.0–v15.2** (setmetatable VM objects and the v15.0 wrapper),
-  unchanged from the original tool's behaviour on v15.1/v15.2.
+- **Luraph v14.7–v14.9**: detected and reported, but no build here
+  lifts them — the three binaries are v15-only and reject v14 files.
+- **Luraph v15.0, v15.1 and v15.2**, one build each (setmetatable VM
+  objects and the v15.0 wrapper); a file is only ever lifted by its
+  own version's binary.
 - `LPH_PRECHECK` (below).
 - Luarmor is detected but not lifted.
 
-Known limitation: a small subset of v14.7 (59 of 1123 samples) plus a
-few later files are written in a **Lua 5.4 dialect** (`goto`, bitwise
-operators, hex-float literals) rather than Luau. The bundled Luau
-parser cannot read them; they fall back to a run trace with a note
-instead of a lifted program. Supporting them needs a Lua 5.4 engine
-and a port of the capture harness.
+Note: the bundled parser is Luau-only; files written in a Lua 5.4
+dialect (`goto`, bitwise operators, hex-float literals) cannot be
+parsed. (The v14.7 corpus contains some.)
 
 ## LPH_PRECHECK
 

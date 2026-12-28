@@ -191,6 +191,17 @@ fn version_of(plugin: Plugin, _format: Format, source: &[u8]) -> String {
     }
 }
 
+/// The exact version string from the header (`v15.0`, `v14.9`, ...),
+/// if there is one near the top. Unlike [`version`], a missing header
+/// is `None` here rather than the shape's default version — the
+/// per-version binaries decide acceptance from this.
+pub fn exact_header_version(source: &[u8]) -> Option<String> {
+    header_version(source).map(|(major, minor)| match minor {
+        Some(minor) => format!("v{major}.{minor}"),
+        None => format!("v{major}"),
+    })
+}
+
 #[allow(dead_code)]
 pub fn detect(source: &[u8]) -> (Plugin, f64) {
     let found = detect_full(source);

@@ -123,6 +123,18 @@ guessing.
    unlifted block, now the full 39-function lift (9 functions still
    incomplete there — 16 blocks bound to never-executed encrypted
    constants, which remain reported, not invented).
+9. **Per-version binaries, per-version implementations**
+   (`luraph/native/crates/luraph1{50,51,52}-deobfuscator`): the CLI is
+   now a Cargo workspace — a shared `luraph-core` engine plus three
+   binary crates, each carrying only its own version's profile
+   (detection acceptance from its exact header; for v15.2 also the
+   anti-format preprocessing, moved out of the engine into that
+   crate). There is no all-versions binary. A wrong-version file is
+   rejected by the binary's own profile before capture; no code path
+   in it could lift another version. Verified: all cross-version
+   pairings rejected (including v14.x), matched files lift (v15.2
+   corpus output byte-identical to the pre-split build), 102 tests
+   pass (99 engine + profile tests).
 
 ## Bug / gap list (open)
 

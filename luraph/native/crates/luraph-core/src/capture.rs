@@ -32,7 +32,7 @@ struct ChunkHash {
 }
 
 static PROTOCOL: LazyLock<Protocol> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../resources/protocol.json")).expect("bundled protocol")
+    serde_json::from_str(include_str!("../../../../resources/protocol.json")).expect("bundled protocol")
 });
 static PROTO_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"local PROTO = \{[^}]*\}").unwrap());
