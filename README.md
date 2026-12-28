@@ -7,17 +7,25 @@ and `LPH_PRECHECK` support.
 
 ## Building
 
-Requires a Rust toolchain (edition 2024, so Rust ≥ 1.85) and crates.io
-access, or the vendored registry this repository was built with:
+One command, from the native folder (no extra flags or environment
+variables; `rust-toolchain.toml` makes rustup select Rust 1.88
+automatically, downloading it if needed — edition 2024 needs ≥ 1.85,
+the code's let-chains need ≥ 1.88):
 
 ```sh
-cargo build --release --manifest-path luraph/native/Cargo.toml
+cd luraph/native
+cargo build --release
 ```
 
-The binary is `luraph/native/target/release/luraph-deob`. It finds its
-runtime (`runtime/envlog.luau`, the bundled `luau`/`luau-ast`
-executables) relative to the repository checkout; set `DEOB_ROOT` to the
-`luraph/` directory when running from elsewhere.
+The binary is `luraph/native/target/release/luraph-deob`
+(`luraph-deob.exe` on Windows). It needs crates.io access for the first
+build. To run it, it finds its runtime (`runtime/envlog.luau`, the
+bundled `luau`/`luau-ast` executables under `bin/`) without any setup:
+`DEOB_ROOT` if set, else the folder containing the executable (or a
+parent folder) when that folder holds `runtime/envlog.luau` or a `bin/`
+folder — so dropping the exe next to the project's `bin/` folder just
+works. Set `DEOB_ROOT` to the `luraph/` directory only when running a
+copy of the exe from somewhere unrelated.
 
 ## Usage
 

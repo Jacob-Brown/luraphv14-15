@@ -85,6 +85,22 @@ guessing.
    (status, wholly-lifted, stubbed, constants, AST counts, validity) with
    golden-baseline comparison, plus original-vs-output behaviour checks
    under a stub executor env. See `regression/README.md`.
+4. **Precheck string keys** (`instrument.rs`): a user-supplied string key
+   (`--precheck-key abc…`) was spliced into the loader as a bare
+   identifier — an undefined global, so the patched check returned `nil`
+   and the payload decrypted to garbage. Keys now splice through
+   `precheck_literal` (numbers/number-tables bare, anything else quoted),
+   and expected keys are also recovered from *string* comparisons in the
+   loader (`precheck_expected` previously only recognised numbers).
+   Verified on a synthetic precheck loader: the hooked source now reads
+   `do return "swPgoLiu…" end`; numeric keys unchanged. Unit tests added.
+5. **Exe-relative project root** (`main.rs::project_root`): with no
+   `DEOB_ROOT`, a folder containing the executable (or a parent) now also
+   counts as the project root when it holds `bin/<platform>/luau` — an
+   exe dropped next to the project's `bin/` folder runs with zero setup.
+6. **One-command build**: `luraph/native/rust-toolchain.toml` pins Rust
+   1.88 so rustup auto-selects it; `cargo build --release` in
+   `luraph/native/` is now the whole build story (README updated).
 
 ## Bug / gap list (open)
 

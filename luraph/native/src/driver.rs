@@ -368,7 +368,7 @@ pub fn run(
     }
     let precheck_note = (!prechecks.is_empty() && prechecks.iter().any(|p| !p.patched))
         .then(|| {
-            "this script's loader runs an LPH_PRECHECK: it checks the environment and uses the result to decrypt the payload, and the expected key is not written in the loader; re-run with --precheck-key <number> (once per check) if you know it".to_owned()
+            "this script's loader runs an LPH_PRECHECK: it checks the environment and uses the result to decrypt the payload, and the expected key is not written in the loader; re-run with --precheck-key <key> (once per check; a number or the exact string the check returns) if you know it".to_owned()
         });
     let mut patched = instrument::spin(patched, job.plugin);
     let prelude = args

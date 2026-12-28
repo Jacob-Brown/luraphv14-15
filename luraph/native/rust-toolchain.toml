@@ -1,0 +1,5 @@
+# Pinned so a plain `cargo build --release` in this folder just works:
+# with rustup present it selects (and if needed downloads) this toolchain
+# automatically. Edition 2024 + let-chains need Rust >= 1.88.
+[toolchain]
+channel = "1.88"
