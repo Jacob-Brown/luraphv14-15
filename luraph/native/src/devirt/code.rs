@@ -2,8 +2,9 @@
 //! outcomes for every instruction at every state the walk reaches.
 
 use super::ast::Decl;
+use super::facts::{CARRIED, CARRIED_END};
 use super::value::*;
-use crate::lower::Name;
+use crate::lower::{Name, Op, UnOp};
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
@@ -70,6 +71,119 @@ impl Stmt {
                 matches!(**target, Expr::Pseudo(_, 0)) && !is_nil && !self.needs_loop()
             }
             _ => false,
+        }
+    }
+}
+
+/// Whether register `n` is marked written in a junk-analysis bitset.
+pub fn is_written(written: &[u64; 4], n: i64) -> bool {
+    (0..256).contains(&n) && written[(n as usize) / 64] >> ((n as usize) % 64) & 1 == 1
+}
+
+/// Mark register `n` written in a junk-analysis bitset.
+pub fn mark_written(written: &mut [u64; 4], n: i64) {
+    if (0..256).contains(&n) {
+        written[(n as usize) / 64] |= 1 << ((n as usize) % 64);
+    }
+}
+
+/// Whether `e` is exactly a read of an ordinary register (not a carried
+/// one) that no path wrote.
+fn unwritten_reg(e: &E, written: &[u64; 4]) -> bool {
+    matches!(&**e, Expr::Reg(reg) if (0..256).contains(&reg.n) && !is_written(written, reg.n))
+}
+
+/// Registers a call with the caller's frame leaves written.
+fn apply_frame(frame: &FrameCall, written: &mut [u64; 4]) {
+    match frame {
+        FrameCall::Writes(writes) => {
+            for reg in writes.keys() {
+                mark_written(written, *reg);
+            }
+        }
+        // Its effect on the registers is not known: afterwards any of them
+        // may have been written.
+        FrameCall::Fails => *written = [!0; 4],
+        FrameCall::Unknown | FrameCall::Spares => {}
+    }
+}
+
+/// Whether evaluating `e` must crash because it reads a register that was
+/// never written where Lua raises on nil: indexing it, arithmetic,
+/// comparison, concatenation, negation or length. Ported from the second
+/// deobfuscator's junk analysis (`lph/junk.py::crash`).
+pub fn crashes_on(e: &E, written: &[u64; 4]) -> bool {
+    match &**e {
+        Expr::Reg(reg) => {
+            !(0..256).contains(&reg.n) && !(CARRIED..CARRIED_END).contains(&reg.n)
+        }
+        Expr::Index(base, _) => {
+            unwritten_reg(base, written) || e.parts().iter().any(|p| crashes_on(p, written))
+        }
+        Expr::Bin(op, a, b) => {
+            const MATH: [Op; 12] = [
+                Op::Add,
+                Op::Sub,
+                Op::Mul,
+                Op::Div,
+                Op::FloorDiv,
+                Op::Mod,
+                Op::Pow,
+                Op::Concat,
+                Op::Lt,
+                Op::Le,
+                Op::Gt,
+                Op::Ge,
+            ];
+            (MATH.contains(op) && (unwritten_reg(a, written) || unwritten_reg(b, written)))
+                || crashes_on(a, written)
+                || crashes_on(b, written)
+        }
+        Expr::Un(op, a) => {
+            (matches!(op, UnOp::Minus | UnOp::Len) && unwritten_reg(a, written))
+                || crashes_on(a, written)
+        }
+        _ => e.parts().iter().any(|p| crashes_on(p, written)),
+    }
+}
+
+impl Stmt {
+    /// Whether this statement reads a never-written register where nil
+    /// crashes, updating `written` with the register it assigns, if any.
+    /// The value is evaluated before the assignment lands.
+    pub fn crash_read(&self, written: &mut [u64; 4]) -> bool {
+        match self {
+            Self::Assign { target, value, .. } => {
+                let bad = crashes_on(value, written) || crashes_on(target, written);
+                if let Expr::Reg(reg) = &**target {
+                    mark_written(written, reg.n);
+                }
+                bad
+            }
+            Self::Call { func, args, frame, .. } => {
+                let bad = crashes_on(func, written)
+                    || args.items.iter().any(|a| crashes_on(a, written));
+                apply_frame(frame, written);
+                bad
+            }
+            Self::SetList { table, values, .. } => {
+                crashes_on(table, written)
+                    || values.items.iter().any(|a| crashes_on(a, written))
+            }
+            Self::Close(_) => false,
+        }
+    }
+
+    /// The registers this statement writes, marked in `written`.
+    pub fn note_write(&self, written: &mut [u64; 4]) {
+        match self {
+            Self::Assign { target, .. } => {
+                if let Expr::Reg(reg) = &**target {
+                    mark_written(written, reg.n);
+                }
+            }
+            Self::Call { frame, .. } => apply_frame(frame, written),
+            _ => {}
         }
     }
 }
@@ -254,6 +368,60 @@ impl Node {
             || self.stmts.iter().any(Stmt::needs_loop)
             || self.next.is_some_and(|next| wrong.contains(&next))
             || is_wrong(&self.then) && is_wrong(&self.other)
+    }
+
+    /// Registers written along every path of this tree, reported at each
+    /// node that leads on to instruction `next` (the caller unions them
+    /// into that instruction's entry set).
+    pub fn junk_writes(&self, written: &mut [u64; 4], into: &mut dyn FnMut(usize, [u64; 4])) {
+        for stmt in &self.stmts {
+            stmt.note_write(written);
+        }
+        if let Some(next) = self.next {
+            into(next, *written);
+        }
+        if let Some(child) = &self.then {
+            let mut w = *written;
+            child.junk_writes(&mut w, into);
+        }
+        if let Some(child) = &self.other {
+            let mut w = *written;
+            child.junk_writes(&mut w, into);
+        }
+    }
+
+    /// Whether every way through this node crashes on a register no path
+    /// wrote, dies where the walk could not follow, or leads to a junk
+    /// instruction: the wrong side of an always-true check decrypts into
+    /// exactly such code. `junk` holds junk instruction (state) indices.
+    pub fn is_junk(&self, junk: &HashSet<usize>, written: &[u64; 4]) -> bool {
+        if self.error.is_some() || matches!(self.ends, Some((_, End::Error(_)))) {
+            return true;
+        }
+        let mut w = *written;
+        for stmt in &self.stmts {
+            if stmt.crash_read(&mut w) {
+                return true;
+            }
+        }
+        if self.condition.as_ref().is_some_and(|c| crashes_on(c, &w)) {
+            return true;
+        }
+        let outcome_junk = match &self.outcome {
+            Outcome::Crash => true,
+            Outcome::Return(args) => args.items.iter().any(|a| crashes_on(a, &w)),
+            Outcome::Next(_) => self.next.is_some_and(|next| junk.contains(&next)),
+            Outcome::None => self.next.is_some_and(|next| junk.contains(&next)),
+        };
+        if self.condition.is_none() {
+            return outcome_junk
+                || (self.next.is_none() && matches!(self.outcome, Outcome::None));
+        }
+        let side = |child: &Option<Box<Self>>| match child {
+            Some(child) => child.is_junk(junk, &w),
+            None => outcome_junk,
+        };
+        side(&self.then) && side(&self.other)
     }
 
     /// Whether the walk can't tell where some way through it goes.

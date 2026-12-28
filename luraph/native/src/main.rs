@@ -93,7 +93,7 @@ impl Default for Args {
             keep_harness: false,
             keep_preamble: false,
             timeout: 90,
-            budget: 30,
+            budget: 90,
             max_runs: 12,
             devirt_rounds: 200,
             executor: "Wave".to_owned(),

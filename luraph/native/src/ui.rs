@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The first line of every output.
-pub const WATERMARK: &str = "-- Deobfuscated by Fischer Deobf";
+pub const WATERMARK: &str = "-- Deobfuscated by Fischer Deobfuscator  https://discord.gg/RHnxt66aUh";
 
 pub const GREEN: &str = "1;32";
 pub const RED: &str = "1;31";

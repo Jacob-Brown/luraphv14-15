@@ -1,0 +1,15 @@
+[package]
+name = "secrecy"
+version = "0.8.0"
+edition = "2021"
+description = "Handling sensitive data in a potentially safer way (local compatible implementation)"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["alloc"]
+alloc = ["zeroize/alloc"]
+
+[dependencies]
+bytes = { version = "1", optional = true }
+serde = { version = "1", optional = true }
+zeroize = { version = "1.4", default-features = false }

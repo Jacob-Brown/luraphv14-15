@@ -1,0 +1,213 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *"
+
+env:
+  CARGO_TERM_COLOR: always
+  INLINE_IGNORE_PATTERN: "drop_in_place|::fmt::"
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-13, macos-latest, windows-latest] # macos-13 for last x86_64 macOS
+        toolchain: ["1.38.0", stable, beta, nightly]
+        features:
+          [
+            "",
+            "--features public_imp",
+            "--features std,public_imp,aarch64_neon",
+            "--features std,public_imp,aarch64_neon,aarch64_neon_prefetch",
+          ]
+        rustflags:
+          [
+            "-D warnings",
+            "-D warnings -C target-feature=+avx2",
+            "-D warnings -C target-feature=+sse4.2",
+          ]
+        exclude:
+          - os: macos-latest
+            rustflags: "-D warnings -C target-feature=+avx2"
+          - os: macos-latest
+            rustflags: "-D warnings -C target-feature=+sse4.2"
+          - os: macos-latest
+            toolchain: "1.38.0" # macOS ARM64 is not supported by 1.38.0
+          - os: macos-13 # macos-12 (or later) does not work with 1.38.0
+            toolchain: "1.38.0"
+          - features: "--features std,public_imp,aarch64_neon,aarch64_neon_prefetch"
+        include:
+          - os: macos-latest # aarch64_neon_prefetch is only supported on macOS ARM64 nightly
+            features: "--features std,public_imp,aarch64_neon,aarch64_neon_prefetch"
+            toolchain: "nightly"
+            rustflags: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - name: Run tests
+        run: cargo test --no-default-features ${{ matrix.features }} --all-targets --verbose
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+
+  test-inlining-x86:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        toolchain: ["1.38.0", stable, beta, nightly]
+    defaults:
+      run:
+        working-directory: inlining
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Install cargo-asm
+        run: cargo install cargo-asm
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - name: Set default toolchain
+        run: rustup default ${{ matrix.toolchain }}
+      - name: Check if the expected fns are inlined
+        run: |
+          cargo clean;cargo asm|egrep -v $INLINE_IGNORE_PATTERN|diff -u expected-methods-x86-std.txt -
+          cargo clean;RUSTFLAGS="-C target-feature=+avx2" cargo asm|egrep -v $INLINE_IGNORE_PATTERN|diff -u expected-methods-x86-std-avx2.txt -
+          cargo clean;cargo asm --no-default-features|egrep -v $INLINE_IGNORE_PATTERN|diff -u empty.txt -
+          cargo clean;RUSTFLAGS="-C target-feature=+avx2" cargo asm --no-default-features|egrep -v $INLINE_IGNORE_PATTERN|diff -u expected-methods-x86-nostd-avx2.txt -
+          cargo clean;RUSTFLAGS="-C target-feature=+sse4.2" cargo asm --no-default-features|egrep -v $INLINE_IGNORE_PATTERN|diff -u expected-methods-x86-nostd-sse42.txt -
+
+  test-inlining-aarch64-enabled-by-default:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        toolchain: [nightly, beta, stable]
+        target: [aarch64-unknown-linux-gnu, aarch64-apple-darwin]
+    defaults:
+      run:
+        working-directory: inlining
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          targets: ${{ matrix.target }}
+      - name: Install cargo-asm
+        run: cargo install cargo-asm
+      - name: Check if the expected fns are inlined
+        run: |
+          cargo clean;cargo asm --target ${{ matrix.target }} --features aarch64_neon|egrep -v $INLINE_IGNORE_PATTERN|diff -u expected-methods-aarch64-neon.txt -
+          cargo clean;cargo asm --target ${{ matrix.target }} --no-default-features --features aarch64_neon|egrep -v $INLINE_IGNORE_PATTERN|diff -u expected-methods-aarch64-neon.txt -
+          cargo clean;cargo asm --target ${{ matrix.target }}|egrep -v $INLINE_IGNORE_PATTERN|diff -u expected-methods-aarch64-neon.txt -
+          cargo clean;cargo asm --target ${{ matrix.target }} --no-default-features|egrep -v $INLINE_IGNORE_PATTERN|diff -u expected-methods-aarch64-neon.txt -
+
+  test-doc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Run cargo doc
+        run: cargo doc --features public_imp
+        env:
+          RUSTDOCFLAGS: --cfg docsrs
+
+  cross-build-arm-default:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        toolchain: ["1.38.0", stable, beta, nightly]
+        target: [arm-unknown-linux-gnueabi, aarch64-unknown-linux-gnu]
+        features: ["--features std", ""]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --no-default-features --target ${{ matrix.target }} ${{ matrix.features }} --verbose
+
+  cross-buildfeature-aarch64-neon:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        toolchain: [1.59.0, stable, beta, nightly]
+        target: [aarch64-unknown-linux-gnu, aarch64-apple-darwin]
+        features: ["--features std,aarch64_neon", "--features aarch64_neon"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --no-default-features --target ${{ matrix.target }} ${{ matrix.features }} --verbose
+
+  cross-build-i686:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        toolchain: [stable, nightly]
+        features:
+          [
+            "",
+            "--features std",
+            "--features public_imp",
+            "--features std,public_imp",
+          ]
+        rustflags:
+          [
+            "-D warnings",
+            "-D warnings -C target-feature=+avx2",
+            "-D warnings -C target-feature=+sse4.2",
+          ]
+        target: [i686-unknown-linux-gnu, i686-pc-windows-msvc]
+        exclude:
+          - os: ubuntu-latest
+            target: i686-pc-windows-msvc
+          - os: windows-latest
+            target: i686-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          targets: ${{ matrix.target }}
+      - name: Run tests
+        run: cargo build --no-default-features ${{ matrix.features }} --target ${{ matrix.target }} --verbose
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+
+  fmt_check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+  clippy_check:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy
+      - name: Clippy - all features enabled
+        run: cargo clippy --all-targets --all-features
+      - name: Clippy - all features disabled
+        run: cargo clippy --all-targets --no-default-features

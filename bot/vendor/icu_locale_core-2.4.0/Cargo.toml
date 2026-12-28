@@ -1,0 +1,55 @@
+# This file is part of ICU4X. For terms of use, please see the file
+# called LICENSE at the top level of the ICU4X source tree
+# (online at: https://github.com/unicode-org/icu4x/blob/main/LICENSE ).
+
+[package]
+name = "icu_locale_core"
+description = "API for managing Unicode Language and Locale Identifiers"
+keywords = ["unicode", "language-tags", "bcp47"]
+
+version = "2.4.0"
+edition = "2024"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+displaydoc = { version = "^0.2.3" }
+litemap = { version = "^0.8.0" }
+tinystr = { version = "^0.8.5" }
+writeable = { version = "^0.6.4" }
+
+databake = { version = "^0.2.0", features = ["derive"], optional = true }
+serde = { version = "^1.0.220", features = ["derive"], optional = true }
+zerovec = { version = "^0.11.9", optional = true }
+
+[features]
+databake = ["dep:databake", "alloc"]
+serde = ["dep:serde", "tinystr/serde"]
+zerovec = ["dep:zerovec", "tinystr/zerovec"]
+alloc = ["litemap/alloc", "tinystr/alloc", "writeable/alloc", "serde?/alloc"]
+
+[lib]
+bench = false # This option is required for Benchmark CI
+
+[[bench]]
+name = "subtags"
+harness = false
+
+[[bench]]
+name = "langid"
+harness = false
+
+[[bench]]
+name = "locale"
+harness = false
+
+[[bench]]
+name = "iai_langid"
+harness = false
+
+[package.metadata.cargo-semver-checks.lints]
+repr_transparent_added = "allow"
+
+
+[lints]

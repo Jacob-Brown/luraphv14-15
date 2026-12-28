@@ -1,0 +1,16 @@
+[package]
+name = "compression-core"
+version = "0.4.34"
+edition = "2018"
+description = """
+Abstractions for compression algorithms.
+"""
+keywords = ["compression", "codec", "buffer", "async-compression"]
+readme = "../../README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+
+[lints]
