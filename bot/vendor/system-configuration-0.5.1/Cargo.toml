@@ -1,0 +1,9 @@
+[package]
+name = "system-configuration"
+version = "0.5.1"
+edition = "2021"
+
+[dependencies]
+bitflags = { version = "^1" }
+core-foundation = { version = "^0.9" }
+system-configuration-sys = { version = "^0.5" }

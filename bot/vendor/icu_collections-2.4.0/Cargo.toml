@@ -1,0 +1,55 @@
+# This file is part of ICU4X. For terms of use, please see the file
+# called LICENSE at the top level of the ICU4X source tree
+# (online at: https://github.com/unicode-org/icu4x/blob/main/LICENSE ).
+
+[package]
+name = "icu_collections"
+description = "Collection of API for use in ICU libraries."
+keywords = ["unicode", "data-structures"]
+
+version = "2.4.0"
+edition = "2024"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[package.metadata.cargo-all-features]
+max_combination_size = 3
+
+[dependencies]
+displaydoc = { version = "^0.2.3" }
+yoke = { version = "^0.8.4", features = ["derive"] }
+zerofrom = { version = "^0.1.6", features = ["derive"] }
+zerovec = { version = "^0.11.9", features = ["derive", "yoke"] }
+potential_utf = { version = "^0.1.3", features = ["zerovec"] }
+utf_types = { version = "*" }
+utf16_iter = { version = "*" }
+utf8_iter = { version = "^1.0.4" }
+
+serde = { version = "^1.0.220", features = ["derive"], optional = true }
+databake = { version = "^0.2.0", features = ["derive"], optional = true }
+
+[features]
+serde = ["dep:serde", "zerovec/serde", "potential_utf/serde", "alloc"]
+databake = ["dep:databake", "zerovec/databake"]
+alloc = ["serde?/alloc", "zerovec/alloc"]
+
+[lib]
+bench = false  # This option is required for Benchmark CI
+
+[[bench]]
+name = "codepointtrie"
+harness = false
+path = "benches/codepointtrie.rs"
+
+[[bench]]
+name = "iai_cpt"
+harness = false
+path = "benches/iai_cpt.rs"
+
+[[bench]]
+name = "inv_list"
+harness = false
+path = "benches/inv_list.rs"
+
+[lints]

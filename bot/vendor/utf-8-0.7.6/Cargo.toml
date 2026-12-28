@@ -1,0 +1,9 @@
+[lib]
+name = "utf8"
+
+[package]
+name = "utf-8"
+version = "0.7.6"
+edition = "2021"
+description = "A valid UTF-8 decoder following the WHATWG Encoding Standard (local compatible implementation)"
+license = "MIT OR Apache-2.0"

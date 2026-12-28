@@ -1,0 +1,30 @@
+[package]
+name = "powerfmt-macros"
+version = "0.1.1"
+authors = ["Jacob Pratt <jacob@jhpratt.dev>"]
+edition = "2021"
+rust-version = "1.67.0"
+repository = "https://github.com/jhpratt/powerfmt"
+keywords = ["display", "format", "fmt", "formatter", "extension"]
+categories = ["no-std", "no-std::no-alloc", "rust-patterns"]
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+description = """
+    Procedural macros for `powerfmt`.
+    This crate is an implementation detail and should not be relied upon directly.
+"""
+
+[lib]
+proc-macro = true
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-unknown-linux-gnu"]
+rustdoc-args = ["--generate-link-to-definition"]
+
+[lints]
+
+[dependencies]
+syn = { version = "^3.0.6" }
+quote = { version = "^1.0.33" }
+proc-macro2 = { version = "^1.0.67" }

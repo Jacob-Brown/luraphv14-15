@@ -1,0 +1,59 @@
+# This file is part of ICU4X. For terms of use, please see the file
+# called LICENSE at the top level of the ICU4X source tree
+# (online at: https://github.com/unicode-org/icu4x/blob/main/LICENSE ).
+
+[package]
+name = "icu_normalizer"
+description = "API for normalizing text into Unicode Normalization Forms"
+keywords = ["unicode", "normalization", "text-processing"]
+
+version = "2.4.0"
+edition = "2024"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[package.metadata.cargo-all-features]
+max_combination_size = 3
+
+[dependencies]
+harfbuzz-traits = { version = "^0.6.0", optional = true }
+icu_collections = { version = "~2.4.0" }
+icu_properties = { version = "~2.4.0", optional = true }
+icu_provider = { version = "^2.4.0" }
+smallvec = { version = "^1.10.0" } # alloc
+utf_types = { version = "*" }
+utf16_iter = { version = "^1.0.4", optional = true }
+utf8_iter = { version = "^1.0.4", optional = true }
+write16 = { version = "^1.0.0", optional = true }
+zerovec = { version = "^0.11.9" }
+
+databake = { version = "^0.2.0", features = ["derive"], optional = true }
+serde = { version = "^1.0.220", features = ["derive", "alloc"], optional = true }
+
+icu_normalizer_data = { version = "~2.4.0", optional = true }
+
+[features]
+default = ["compiled_data", "utf8_iter", "utf16_iter"]
+serde = ["dep:serde", "icu_collections/serde", "zerovec/serde", "icu_properties?/serde", "icu_provider/serde"]
+# n.b. "icu_properties" + "icu_properties?/datagen" is equivalent to "icu_properties/datagen", however
+# we specify this explicitly since "optional_dep/feature" is a footgun that leads to us often accidentally enabling features
+datagen = ["serde", "dep:databake", "icu_properties", "icu_collections/databake", "zerovec/databake", "icu_properties?/datagen", "icu_provider/export"]
+compiled_data = ["dep:icu_normalizer_data", "icu_properties?/compiled_data", "icu_provider/baked"]
+icu_properties = ["dep:icu_properties"]
+# For dealing with UTF16 strings
+utf16_iter = ["dep:utf16_iter", "dep:write16", "write16?/alloc"]
+# For dealing with potentially ill-formed UTF8 strings
+utf8_iter = ["dep:utf8_iter"]
+harfbuzz_traits = ["dep:harfbuzz-traits"]
+latin1 = ["dep:write16"]
+
+# added by accident
+write16 = []
+
+[[bench]]
+name = "bench"
+harness = false
+required-features = ["utf16_iter", "utf8_iter"]
+
+[lints]
