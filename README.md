@@ -7,17 +7,25 @@ and `LPH_PRECHECK` support.
 
 ## Building
 
-Requires a Rust toolchain (edition 2024, so Rust ≥ 1.85) and crates.io
-access, or the vendored registry this repository was built with:
+One command, from the native folder (no extra flags or environment
+variables; `rust-toolchain.toml` makes rustup select Rust 1.88
+automatically, downloading it if needed — edition 2024 needs ≥ 1.85,
+the code's let-chains need ≥ 1.88):
 
 ```sh
-cargo build --release --manifest-path luraph/native/Cargo.toml
+cd luraph/native
+cargo build --release
 ```
 
-The binary is `luraph/native/target/release/luraph-deob`. It finds its
-runtime (`runtime/envlog.luau`, the bundled `luau`/`luau-ast`
-executables) relative to the repository checkout; set `DEOB_ROOT` to the
-`luraph/` directory when running from elsewhere.
+The binary is `luraph/native/target/release/luraph-deob`
+(`luraph-deob.exe` on Windows). It needs crates.io access for the first
+build. To run it, it finds its runtime (`runtime/envlog.luau`, the
+bundled `luau`/`luau-ast` executables under `bin/`) without any setup:
+`DEOB_ROOT` if set, else the folder containing the executable (or a
+parent folder) when that folder holds `runtime/envlog.luau` or a `bin/`
+folder — so dropping the exe next to the project's `bin/` folder just
+works. Set `DEOB_ROOT` to the `luraph/` directory only when running a
+copy of the exe from somewhere unrelated.
 
 ## Usage
 
@@ -89,3 +97,24 @@ themselves from `.strings.txt`. Lifted output still contains clearly
 marked placeholders where lifting stopped: `error("devirt: ...")` for
 unlifted blocks and `luraph_runtimeN(...)` stubs for the VM object's
 own decryptor helpers that no captured table entry names.
+
+## Diagnostics
+
+The `--json` done event reports, besides the verdict: functions wholly
+lifted / incomplete / failed, unlifted blocks, undecoded constants,
+`error("devirt: ...")` stubs actually present in the emitted text
+(`stubbed`), and Luau-AST counts of closures, loops and branches in the
+output. A "Complete" verdict requires zero of every gap counter and
+valid syntax; anything short is reported with the exact counts (see
+`gaps()` in `luraph/native/src/main.rs`).
+
+## v15 audit, compatibility and regression suite
+
+- `docs/v15-compatibility.md` — feature × version matrix (VM types,
+  presets, settings, macros) with per-feature support status.
+- `docs/v15-audit.md` — pipeline audit findings, why some outputs fail
+  to execute, open bug list, and the fresh 41-file v15 corpus results.
+- `regression/` — corpus regression + behaviour harness
+  (`regression.py`, `stub_env.lua`) with the golden baseline
+  `regression/baseline-v15.json`. Run after rebuilding:
+  `python3 regression/regression.py --baseline regression/baseline-v15.json`.

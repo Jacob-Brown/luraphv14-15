@@ -979,6 +979,114 @@ pub struct PrecheckInfo {
 }
 
 /// The literal text of a number node (possibly negated), as Luau accepts it.
+/// A Luau string literal for `text`, for splicing into the loader as a
+/// precheck key. Bytes above ASCII become `\ddd` escapes (the loader
+/// source the AST came from was decoded byte-preservingly, so a char in
+/// U+0080..U+00FF is one original byte).
+fn quote_luau_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (' '..'\x7f').contains(&c) => out.push(c),
+            c if (c as u32) < 256 => out.push_str(&format!("\\{:03}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A string-constant node as a quoted Luau literal, when it is one.
+fn precheck_string_literal(node: &Node) -> Option<String> {
+    (tag(node) == "AstExprConstantString")
+        .then(|| node["value"].as_str())
+        .flatten()
+        .map(quote_luau_string)
+}
+
+/// Whether `text` is a Luau number literal (decimal or hex, optional `-`).
+fn is_number_literal(text: &str) -> bool {
+    let text = text.strip_prefix('-').unwrap_or(text);
+    if text.is_empty() {
+        return false;
+    }
+    if let Some(hex) = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    let mut chars = text.chars().peekable();
+    let mut digits = 0;
+    while matches!(chars.peek(), Some(c) if c.is_ascii_digit()) {
+        digits += 1;
+        chars.next();
+    }
+    if chars.peek() == Some(&'.') {
+        chars.next();
+        while matches!(chars.peek(), Some(c) if c.is_ascii_digit()) {
+            digits += 1;
+            chars.next();
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if matches!(chars.peek(), Some('e' | 'E')) {
+        chars.next();
+        if matches!(chars.peek(), Some('+' | '-')) {
+            chars.next();
+        }
+        let mut exponent = 0;
+        while matches!(chars.peek(), Some(c) if c.is_ascii_digit()) {
+            exponent += 1;
+            chars.next();
+        }
+        if exponent == 0 {
+            return false;
+        }
+    }
+    chars.next().is_none()
+}
+
+/// Whether `text` is a `{...}` table whose items are all number literals.
+fn is_number_table(text: &str) -> bool {
+    let Some(inner) = text
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+    else {
+        return false;
+    };
+    inner.split(',').all(|item| {
+        let item = item.trim();
+        item.is_empty() || is_number_literal(item)
+    })
+}
+
+/// The Luau literal a precheck key text should be spliced as after
+/// `return`: numbers and number tables as-is, an already-quoted string
+/// as-is, and anything else — a user-supplied string key such as
+/// `--precheck-key abc123` — as a quoted string literal. Splicing a
+/// string key bare (the old behaviour) made the check return an
+/// undefined global (nil), so the payload decrypted to garbage.
+fn precheck_literal(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if is_number_literal(text) || is_number_table(text) || text.starts_with('"') {
+        Some(text.to_owned())
+    } else {
+        Some(quote_luau_string(text))
+    }
+}
+
 fn precheck_number(node: &Node) -> Option<String> {
     match tag(node) {
         "AstExprConstantNumber" => {
@@ -1367,8 +1475,16 @@ fn precheck_expected(scope: &Node, call_at: Site) -> Option<String> {
         }
         let (left, right) = (&node["left"], &node["right"]);
         for (side, other) in [(left, right), (right, left)] {
-            let Some(literal) = precheck_number(unwrap(other, false)) else {
-                continue;
+            // The expected key may be a number or a string constant; the
+            // arithmetic solving and per-index assembly below are
+            // number-only, so string keys only ever fill `single`.
+            let other = unwrap(other, false);
+            let (literal, is_string) = match precheck_number(other) {
+                Some(text) => (text, false),
+                None => match precheck_string_literal(other) {
+                    Some(text) => (text, true),
+                    None => continue,
+                },
             };
             let side = unwrap(side, false);
             let matches_value = |expr: &Node| {
@@ -1378,7 +1494,8 @@ fn precheck_expected(scope: &Node, call_at: Site) -> Option<String> {
             };
             if matches_value(side) {
                 single = Some(literal);
-            } else if matches!(tag(side), "AstExprBinary")
+            } else if !is_string
+                && matches!(tag(side), "AstExprBinary")
                 && matches!(side["op"].as_str(), Some("Add" | "Sub"))
             {
                 // `(x - C) == K`, `(C + x) == K`, …: solve for x.
@@ -1415,7 +1532,8 @@ fn precheck_expected(scope: &Node, call_at: Site) -> Option<String> {
                 if let Some(value) = solved {
                     single = Some(value);
                 }
-            } else if tag(side) == "AstExprIndexExpr"
+            } else if !is_string
+                && tag(side) == "AstExprIndexExpr"
                 && var_of(&side["expr"]) == bound.as_deref().map(Some).unwrap_or(None)
                 && let Some(index) = precheck_number(&side["index"])
                 && let Ok(index) = index.parse::<i64>()
@@ -1613,20 +1731,23 @@ fn precheck_edits(
     for (_, func, expected) in found {
         let expected = expected.or_else(|| supplied.next().cloned());
         let Some(at) = start(func) else { continue };
-        match expected {
-            Some(text) if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "{}-,.xX ".contains(c)) => {
+        match expected.and_then(|text| precheck_literal(&text).map(|literal| (text, literal))) {
+            Some((text, literal)) => {
                 // `do return <key> end;` as the body's first statement:
                 // nothing of the check runs, and its result is the expected
                 // key. The payload then decrypts as it does for a machine
                 // that passes. (The `do` keeps the original statements
                 // syntactically reachable: Luau allows nothing after a
-                // block's `return`.)
+                // block's `return`.) The key is spliced through
+                // `precheck_literal`: a string key (from the user or a
+                // string comparison in the loader) becomes a quoted
+                // literal, not a bare identifier.
                 let site = body(func)
                     .first()
                     .and_then(start)
                     .or_else(|| end(func).map(|(line, col)| (line, col.saturating_sub(3))));
                 if let Some(site) = site {
-                    edits.push((site, format!("do return {text} end;")));
+                    edits.push((site, format!("do return {literal} end;")));
                 }
                 infos.push(PrecheckInfo {
                     patched: true,
@@ -1810,6 +1931,49 @@ fn is_in(ranges: &[(usize, usize)], at: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precheck_keys_splice_as_the_right_literal_kind() {
+        // Numbers and number tables splice bare, as before.
+        assert_eq!(precheck_literal("0x12345678").as_deref(), Some("0x12345678"));
+        assert_eq!(precheck_literal("-42").as_deref(), Some("-42"));
+        assert_eq!(precheck_literal("3.5").as_deref(), Some("3.5"));
+        assert_eq!(
+            precheck_literal("{0x1234, 0x56789, -0x123456}").as_deref(),
+            Some("{0x1234, 0x56789, -0x123456}")
+        );
+        // A string key (--precheck-key <string>) must splice quoted:
+        // bare, it would return an undefined global (nil) and the payload
+        // would decrypt to garbage.
+        assert_eq!(
+            precheck_literal("swPgoLiuXISxzwUvwTXxeoXRRuVOiLJN").as_deref(),
+            Some("\"swPgoLiuXISxzwUvwTXxeoXRRuVOiLJN\"")
+        );
+        // An already-quoted literal (recovered from a string comparison
+        // in the loader) passes through untouched.
+        assert_eq!(precheck_literal("\"abc\"").as_deref(), Some("\"abc\""));
+        // Quotes and backslashes in a string key are escaped.
+        assert_eq!(
+            precheck_literal("a\"b\\c").as_deref(),
+            Some("\"a\\\"b\\\\c\"")
+        );
+        assert_eq!(precheck_literal("").as_deref(), None);
+        assert_eq!(precheck_literal("  ").as_deref(), None);
+    }
+
+    #[test]
+    fn precheck_number_classification() {
+        for text in ["0", "123", "-1", "0xDEADBEEF", "1e10", "-2.5e-3", ".5"] {
+            assert!(is_number_literal(text), "{text} should be a number");
+        }
+        for text in ["", "-", "12a", "a12", "0x", "1e", "1.2.3", "+1", "swPgo"] {
+            assert!(!is_number_literal(text), "{text} should not be a number");
+        }
+        assert!(is_number_table("{1,2,3}"));
+        assert!(is_number_table("{}"));
+        assert!(!is_number_table("{1,\"x\"}"));
+        assert!(!is_number_table("1,2,3"));
+    }
 
     #[test]
     fn plain_loops_count_their_steps_and_texts_stay() {

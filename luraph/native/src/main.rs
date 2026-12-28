@@ -436,6 +436,10 @@ fn process_file(
         "failed": stats.map(|stats| stats.failed),
         "unlifted": stats.map(|stats| stats.blocks()),
         "constants": stats.map(|stats| stats.constants),
+        "stubbed": stats.map(|stats| stats.stubbed),
+        "closures": stats.map(|stats| stats.closures),
+        "loops": stats.map(|stats| stats.loops),
+        "branches": stats.map(|stats| stats.branches),
         "invalid": match &outcome {
             Outcome::Loaded(error) => error.is_some(),
             _ => stats.is_some_and(|stats| stats.invalid),
@@ -545,6 +549,12 @@ fn gaps(stats: &lift::Stats) -> Vec<String> {
             stats.runtime
         ));
     }
+    if stats.stubbed > 0 {
+        lines.push(format!(
+            "Blocks Marked Not Lifted In Output: {}",
+            stats.stubbed
+        ));
+    }
     if stats.invalid {
         lines.push("The output is not valid Luau".to_owned());
     }
@@ -574,14 +584,27 @@ fn project_root() -> Result<PathBuf> {
     }
     let exe = env::current_exe()?;
     let current = env::current_dir()?;
+    // The folder holding the executable first (the usual layout: the exe
+    // next to `bin/<platform>/luau`), then its parents, then the working
+    // directory's. A folder counts as the project when it holds the
+    // capture runtime (`runtime/envlog.luau`), or the bundled `luau`
+    // under `bin/` — so an exe dropped next to a `bin/` folder works
+    // with no DEOB_ROOT at all.
+    let platform = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+    let luau_name = format!("luau{}", env::consts::EXE_SUFFIX);
+    let has_runtime = |path: &Path| {
+        path.join("src/runtime/envlog.luau").is_file()
+            || path.join("runtime/envlog.luau").is_file()
+    };
+    let has_bin = |path: &Path| path.join("bin").join(&platform).join(&luau_name).is_file();
     exe.ancestors()
         .chain(current.ancestors())
-        .find(|path| {
-            path.join("src/runtime/envlog.luau").is_file()
-                || path.join("runtime/envlog.luau").is_file()
-        })
+        .find(|path| has_runtime(path) || has_bin(path))
         .map(Path::to_path_buf)
-        .context("could not locate the Luraph project; set DEOB_ROOT to its directory")
+        .context(
+            "could not locate the Luraph project (no runtime/envlog.luau or bin/ next to \
+             the executable or in a parent folder); set DEOB_ROOT to its directory",
+        )
 }
 
 fn main_impl() -> Result<u8> {
