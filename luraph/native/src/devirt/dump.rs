@@ -805,15 +805,16 @@ impl<'f> Dump<'f> {
                         let name = name.chars().map(|c| c as u8).collect();
                         source.assigned.get(&(name, key.clone())).copied()
                     };
-                    let field = source.functions.get(&key).copied();
-                    let field = field.filter(|_| is_object(table, &source.functions));
+                    let field_raw = source.functions.get(&key).copied();
+                    let field = field_raw.filter(|_| is_object(table, &source.functions));
                     let assigned_hit = assigned();
                     let hit = field.or(assigned_hit);
                     if std::env::var_os("DEOB_DEBUG_NATIVES").is_some() {
                         eprintln!(
-                            "[bind] hit={} field={} assigned={} name={name} key={key:?} tid={:?}",
+                            "[bind] hit={} field={} field_raw={} assigned={} name={name} key={key:?} tid={:?}",
                             hit.is_some(),
                             field.is_some(),
+                            field_raw.is_some(),
                             assigned_hit.is_some(),
                             table.tid
                         );
@@ -939,6 +940,60 @@ impl<'f> Dump<'f> {
                         }
                         native.node.set(Some(node));
                     }
+                }
+            }
+        }
+        // Third guess, per native: the constructor map has this key, but
+        // the by-name bind rejected it because the table is not the VM
+        // object (a numeric-only dispatch table has none of the object's
+        // named methods, so `is_object` fails). Bind it when the
+        // constructor function at that key is not already bound to a
+        // different native anywhere; the caller verifies the lift.
+        let mut bound: HashSet<usize> = HashSet::default();
+        for capture in self.captures.borrow().values() {
+            for value in capture.values() {
+                let Val::Table(table) = value else {
+                    continue;
+                };
+                for (_, value) in table.entries() {
+                    if let Val::Native(native) = value
+                        && let Some(node) = native.node.get()
+                    {
+                        bound.insert(std::ptr::from_ref(node) as usize);
+                    }
+                }
+            }
+        }
+        for capture in self.captures.borrow().values() {
+            let Ok(model) = self.model_of(capture) else {
+                continue;
+            };
+            let source = &model.source;
+            if source.functions.is_empty() {
+                continue;
+            }
+            for value in capture.values() {
+                let Val::Table(table) = value else {
+                    continue;
+                };
+                for (key, value) in table.entries() {
+                    let Val::Native(native) = value else {
+                        continue;
+                    };
+                    if native.node.get().is_some() {
+                        continue;
+                    }
+                    let Some(node) = source.functions.get(&key).copied() else {
+                        continue;
+                    };
+                    let at = std::ptr::from_ref(node) as usize;
+                    if !bound.insert(at) {
+                        continue;
+                    }
+                    if std::env::var_os("DEOB_DEBUG_NATIVES").is_some() {
+                        eprintln!("[bind-field] key={key:?} tid={:?}", table.tid);
+                    }
+                    native.node.set(Some(node));
                 }
             }
         }
