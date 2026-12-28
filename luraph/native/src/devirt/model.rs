@@ -1,7 +1,7 @@
 //! The shape of the interpreters in a VM source file: their dispatch loops,
 //! the functions that make them, and the variables that hold VM state.
 
-use super::ast::{self, Any, Decl, Expr, Function, Item, Kind, Loc, Node, Source, Stat, StatKind};
+use super::ast::{self, Any, Decl, Expr, Function, Item, Kind, Loc, Local, Node, Source, Stat, StatKind};
 use super::plain::{self, Factory};
 use super::value::{Key, Map, Numbers, Run, Set, Val, unsupported};
 use crate::lower::{Name, Op, UnOp};
@@ -480,13 +480,48 @@ fn v14_pointer(stat: &'static Stat) -> Option<&'static ast::Local> {
     else {
         return None;
     };
-    let (StatKind::Local(_, values) | StatKind::Assign(_, values)) = &first.kind else {
+    if !fetches(first) {
         return None;
+    }
+    // The fetch leads, the rest are constants (for `local N, h = CODE[pc], K`).
+    let is_const = |expr: &ast::Expr| {
+        let mut at = expr;
+        loop {
+            match &at.kind {
+                Kind::Group(inner) => at = inner,
+                Kind::Nil | Kind::Bool(_) | Kind::Num(_) | Kind::Str(_) => return true,
+                _ => return false,
+            }
+        }
     };
-    let [value] = &values[..] else {
-        return None;
-    };
-    fetches(first).then(|| fetch(value.get()))?
+    match &first.kind {
+        StatKind::Local(vars, values) if vars.len() == values.len() => {
+            let [head, rest @ ..] = &values[..] else {
+                return None;
+            };
+            if rest.iter().all(|value| is_const(value.get())) {
+                fetch(head.get())
+            } else {
+                None
+            }
+        }
+        StatKind::Assign(vars, values) if vars.len() == values.len() => {
+            let pairs: Vec<_> = vars.iter().zip(values.iter()).collect();
+            let [(var, head), rest @ ..] = pairs.as_slice() else {
+                return None;
+            };
+            if rest.iter().all(|(_, value)| is_const(value.get())) {
+                var.get()
+                    .local()
+                    .is_some()
+                    .then(|| fetch(head.get()))
+                    .flatten()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The statement that gives a function a name.
@@ -600,22 +635,33 @@ fn v14_parameters(maker: &'static Function) -> (usize, usize) {
 /// of the functions inside too.
 fn closed_over(maker: &'static Function) -> Vec<(Decl, String)> {
     let own: HashSet<Decl> = maker.own_locals().iter().map(|local| local.decl).collect();
-    let mut found = std::collections::BTreeMap::new();
+    let mut found: std::collections::BTreeMap<(String, Decl), &Local> =
+        std::collections::BTreeMap::new();
     ast::visit_function(maker, &mut |node| {
         if let Any::Expr(expr) = node
             && let Some(local) = expr.local()
             && !own.contains(&local.decl)
         {
-            found.insert(local.at.to_string(), local);
+            found.insert((local.at.to_string(), local.decl), local);
         }
         true
     });
-    let is_unique = |name: &Name| found.values().filter(|local| local.name == *name).count() == 1;
-    let unique = found.values().filter(|local| is_unique(&local.name));
-    (1..)
-        .zip(unique)
-        .map(|(number, local)| (local.decl, format!("__venv{number}")))
-        .collect()
+    if std::env::var_os("DEOB_OUTER_DEBUG").is_some() {
+        for local in found.values() {
+            eprintln!("[found] {} decl={} at={}", local.name, local.decl, local.at);
+        }
+    }
+    // The harness numbers by place in the source, so several declarations
+    // at one place (the reader may give one variable two numbers) share a
+    // number, and free locals that share a name are numbered too.
+    let mut numbers: HashMap<String, usize> = HashMap::default();
+    let mut out = Vec::new();
+    for ((at, decl), _) in &found {
+        let next = numbers.len() + 1;
+        let number = *numbers.entry(at.clone()).or_insert(next);
+        out.push((*decl, format!("__venv{number}")));
+    }
+    out
 }
 
 struct Scan {

@@ -337,13 +337,10 @@ fn outer_env(maker: &Node) -> Vec<&str> {
     let own = declarations(maker);
     let mut found = used_locals(&maker["body"]);
     found.retain(|key, _| !own.contains_key(key));
-    let totals = counts(&found);
-    let mut unique: BTreeMap<_, _> = BTreeMap::new();
-    for (key, name) in found {
-        if totals.get(name) == Some(&1) {
-            unique.insert(key, name);
-        }
-    }
+    // Keyed by declaration, so several free locals may share a name: the
+    // hook text resolves each name lexically at its own site, and the
+    // model numbers the declarations in the same order.
+    let unique: BTreeMap<_, _> = found.into_iter().collect();
     unique.into_values().collect()
 }
 
@@ -383,6 +380,7 @@ fn v14_factory<'a>(
     stack: &[&'a Node],
     stmts: &[(&'a Node, usize)],
     pc: &str,
+    any_depth: bool,
 ) -> Option<(&'a Node, &'a Node, &'a Node, &'a str)> {
     let pc_scopes = (1..stack.len())
         .rev()
@@ -410,13 +408,32 @@ fn v14_factory<'a>(
         let maker = stack[i];
         if !array(maker, "args").is_empty() {
             for &closure in &stack[i + 1..] {
-                if let Some((st, name)) = bindings(closure, stmts, Some(i + 1)) {
+                let depth = if any_depth { None } else { Some(i + 1) };
+                if let Some((st, name)) = bindings(closure, stmts, depth) {
                     return Some((maker, closure, st, name));
                 }
             }
         }
     }
     None
+}
+
+/// How often a maker's parameter is indexed with a numeric constant: the
+/// prototype-shaped parameters are read that way throughout a dispatch.
+fn proto_direct_score(maker: &Node, proto: &str) -> u32 {
+    let decl = declarations(maker);
+    let mut score = 0;
+    visit(&maker["body"], &mut |node| {
+        if tag(node) == "AstExprIndexExpr"
+            && let Some(at) = local(unwrap(&node["expr"], true)).and_then(declaration)
+            && decl.get(&at) == Some(&proto)
+            && tag(unwrap(&node["index"], true)) == "AstExprConstantNumber"
+        {
+            score += 1;
+        }
+        true
+    });
+    score
 }
 
 struct Curry<'a> {
@@ -599,6 +616,17 @@ fn factory(function: &Node) -> Option<Factory<'_>> {
     Some(Factory { middle, object })
 }
 
+/// A maker found at a closure site, applied only when no dispatch-loop
+/// maker was found at all.
+struct Deferred<'a> {
+    maker: &'a Node,
+    closure: &'a Node,
+    st: &'a Node,
+    proto: &'a str,
+    bound: &'a str,
+    captured: BTreeSet<&'a str>,
+}
+
 struct Collector<'a> {
     factories: Vec<[Edit; 2]>,
     chunk: &'a str,
@@ -607,9 +635,10 @@ struct Collector<'a> {
     makers: Vec<Edit>,
     recorded: HashSet<(Site, bool)>,
     programs: Vec<walk::Program>,
+    deferred: Vec<Deferred<'a>>,
 }
 
-impl Collector<'_> {
+impl<'a> Collector<'a> {
     fn on_function(&mut self, function: &Node) {
         if self.v14 {
             return;
@@ -659,9 +688,75 @@ impl Collector<'_> {
         }
     }
 
+    /// A closure bound to a local inside a dispatch-shaped maker, found at
+    /// the closure itself: handlers that build payload closures need not
+    /// contain a classic dispatch loop for the maker to be visible.
+    fn on_closure(&mut self, stack: &[&'a Node], stmts: &[(&'a Node, usize)]) {
+        if !self.v14 {
+            return;
+        }
+        if let Some((maker, closure, st, bound)) = v14_factory(stack, stmts, "", true)
+            && let Some(proto) = maker_parameter(maker, true)
+            && proto_direct_score(maker, proto) >= 4
+        {
+            let captured = captures(maker, closure, &[]);
+            let params: HashSet<&str> = array(maker, "args").iter().filter_map(name).collect();
+            if !captured.iter().any(|found| params.contains(found)) {
+                return;
+            }
+            let Some(site) = end(st) else {
+                return;
+            };
+            if self.recorded.contains(&(site, false))
+                || self.deferred.iter().any(|found| end(found.st) == Some(site))
+            {
+                return;
+            }
+            self.deferred.push(Deferred {
+                maker,
+                closure,
+                st,
+                proto,
+                bound,
+                captured,
+            });
+        }
+    }
+
+    fn apply_deferred(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred);
+        for found in deferred {
+            let Deferred {
+                maker,
+                closure,
+                st,
+                proto,
+                bound,
+                captured,
+            } = found;
+            if let Some(site) = body(closure).first().and_then(start) {
+                self.entry(site, proto, None);
+            }
+            if let Some(site) = end(st)
+                && self.recorded.insert((site, false))
+            {
+                self.program(maker, closure, site, proto, &captured);
+                let code = closure_hook(
+                    bound,
+                    proto,
+                    self.chunk,
+                    site,
+                    captured,
+                    CaptureKind::V14(&outer_env(maker)),
+                );
+                self.makers.push((site, code));
+            }
+        }
+    }
+
     fn on_dispatch(&mut self, stack: &[&Node], stmts: &[(&Node, usize)], pc: &str) {
         if self.v14 {
-            if let Some((maker, closure, st, name)) = v14_factory(stack, stmts, pc)
+            if let Some((maker, closure, st, name)) = v14_factory(stack, stmts, pc, false)
                 && let Some(proto) = maker_parameter(maker, true)
             {
                 if let Some(site) = body(closure).first().and_then(start) {
@@ -792,7 +887,7 @@ fn scopes<'a>(
     node: &'a Node,
     path: &mut Vec<&'a Node>,
     stmts: &mut Vec<(&'a Node, usize)>,
-    collector: &mut Collector,
+    collector: &mut Collector<'a>,
 ) {
     match node {
         Node::Array(children) => {
@@ -806,6 +901,7 @@ fn scopes<'a>(
             if func {
                 path.push(node);
                 collector.on_function(node);
+                collector.on_closure(path, stmts);
             }
             if stmt {
                 stmts.push((node, path.len()));
@@ -1602,6 +1698,7 @@ pub fn hooks(
         makers: Vec::new(),
         recorded: HashSet::new(),
         programs: Vec::new(),
+        deferred: Vec::new(),
     };
     scopes(
         &ast["root"],
@@ -1609,6 +1706,9 @@ pub fn hooks(
         &mut Vec::new(),
         &mut collector,
     );
+    if collector.makers.is_empty() {
+        collector.apply_deferred();
+    }
     // An interpreter may be made like that too.
     let hooked: HashSet<Site> = collector.makers.iter().map(|(at, _)| *at).collect();
     let factories = collector.factories.into_iter();

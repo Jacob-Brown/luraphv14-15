@@ -93,6 +93,12 @@ impl Lifter<'_, '_> {
                 Ok(value.clone())
             }
             _ if self.model.v14 => {
+                if std::env::var_os("DEOB_OUTER_DEBUG").is_some() {
+                    eprintln!(
+                        "[miss] local {} decl={} at={} tag={}",
+                        local.name, local.decl, local.at, self.model.tag
+                    );
+                }
                 let name = format!("outer:{}@{}", local.name, local.at);
                 Ok(Val::expr(Expr::Missing(Some(text_key(&name)))))
             }

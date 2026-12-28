@@ -266,17 +266,25 @@ impl<'p, 'f> Functions<'_, 'p, 'f> {
         let state = own_state(model, capture.as_deref()).unwrap_or(state);
         let path = proto.tid.and_then(|id| self.dump.path(id));
         let id = path.map(|path| shared::id(model, &path));
-        let (code, summary, stepper) = self.walk(Setup {
+        let (code, summary, stepper) = match self.walk(Setup {
             model,
             state: state.clone(),
-            proto,
+            proto: proto.clone(),
             frames,
             capture,
             fallback,
             known,
             numbers,
             walk_only: false,
-        })?;
+        }) {
+            Ok(walked) => walked,
+            Err(stop) => {
+                if flag("DEVIRT_DEBUG") {
+                    eprintln!("[lift] proto {label} walk failed: {stop:?}");
+                }
+                return Err(stop);
+            }
+        };
         let Stepper {
             lf: mut lifter,
             initial,
