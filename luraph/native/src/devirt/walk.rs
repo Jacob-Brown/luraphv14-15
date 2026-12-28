@@ -5,7 +5,7 @@
 //! into its junk code.
 
 use super::ast::Decl;
-use super::code::{End, FrameCall, Node, Outcome, Place, State, StateKey, Stmt, identity};
+use super::code::{End, FrameCall, Node, Outcome, Place, State, StateKey, Stmt, identity, mark_written};
 use super::dump::Replaced;
 use super::facts::{self, Edge, Fact, Facts, Var, is_dead, propagate};
 use super::given;
@@ -609,7 +609,12 @@ impl<'a, 'p, 'f> Walk<'a, 'p, 'f> {
         let lf = &mut self.stepper.lf;
         let needed = lf.needed.difference(&lf.jump_regs);
         self.pending.extend(needed);
-        if self.pending.is_empty() && !self.counts && !self.settle() && !self.rule_out() {
+        if self.pending.is_empty()
+            && !self.counts
+            && !self.settle()
+            && !self.rule_out()
+            && !self.rule_out_junk()
+        {
             return Ok(Ok(()));
         }
         if self.is_last() {
@@ -775,6 +780,118 @@ impl<'a, 'p, 'f> Walk<'a, 'p, 'f> {
         let found = found.filter_map(|(test, side)| Some((test, side?)));
         let mut is_new = false;
         for (test, side) in found {
+            is_new |= self.stepper.lf.open_sides.insert(test, side) != Some(side);
+        }
+        is_new
+    }
+
+    /// Finds tests whose wrong side only reads registers that no path wrote,
+    /// in positions where nil crashes (indexing, arithmetic, negation,
+    /// length): such code can never run, so the test always takes the other
+    /// side. The wrong side of an always-true check decrypts into it.
+    ///
+    /// Ported from the second deobfuscator's junk analysis
+    /// (`lph/junk.py`): registers written on entry flow along the
+    /// instruction graph (union over paths, as there), an instruction is
+    /// junk when every way through it crashes that way or leads to a junk
+    /// instruction, and tests with exactly one junk side are decided.
+    /// Disabled with `DEVIRT_NO_JUNK=1`.
+    fn rule_out_junk(&mut self) -> bool {
+        if std::env::var_os("DEVIRT_NO_JUNK").is_some() {
+            return false;
+        }
+        // Registers written before the first instruction: the function's
+        // initial registers, plus whatever the entry point's written-set
+        // fact already knows.
+        let mut seed = [0u64; 4];
+        for (reg, _) in &self.stepper.initial {
+            mark_written(&mut seed, *reg);
+        }
+        if let Some(Fact::Written(regs)) = self.points[0].facts.get(&Var::Written) {
+            for reg in regs.iter() {
+                mark_written(&mut seed, *reg);
+            }
+        }
+        let by_at: HashMap<usize, &Node> = self.nodes.iter().map(|(at, n)| (*at, n)).collect();
+
+        // Written-on-entry set per instruction: union over every path that
+        // reaches it, propagated to a fixpoint along `next` edges.
+        let mut entry: HashMap<usize, [u64; 4]> = HashMap::new();
+        entry.insert(0, seed);
+        let mut queue: VecDeque<usize> = by_at.keys().copied().collect();
+        let mut queued: HashSet<usize> = queue.iter().copied().collect();
+        while let Some(at) = queue.pop_front() {
+            queued.remove(&at);
+            let Some(node) = by_at.get(&at) else { continue };
+            let mut w = entry.get(&at).copied().unwrap_or(seed);
+            let mut merges: Vec<(usize, [u64; 4])> = Vec::new();
+            node.junk_writes(&mut w, &mut |next, written| merges.push((next, written)));
+            for (next, written) in merges {
+                let e = entry.entry(next).or_insert([0; 4]);
+                let before = *e;
+                for i in 0..4 {
+                    e[i] |= written[i];
+                }
+                if *e != before && queued.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        // Junk instructions, least fixpoint: an instruction joins when
+        // every way through it crashes on a never-written register, dies,
+        // or leads to an instruction already known junk.
+        let mut junk: HashSet<usize> = HashSet::new();
+        loop {
+            let mut changed = false;
+            for (at, node) in &self.nodes {
+                if junk.contains(at) {
+                    continue;
+                }
+                let w = entry.get(at).copied().unwrap_or(seed);
+                if node.is_junk(&junk, &w) {
+                    junk.insert(*at);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if junk.is_empty() || junk.contains(&0) {
+            return false;
+        }
+        // Only trust this on a graph whose survivors the walk followed
+        // fully, as `rule_out` does.
+        let fails = self
+            .nodes
+            .iter()
+            .filter(|(at, _)| !junk.contains(at))
+            .any(|(at, node)| node.has_error() && !is_dead(&self.points[*at].facts));
+        if fails {
+            return false;
+        }
+        progress!(
+            "[!] proto {}: {} junk instruction(s) ruled out",
+            self.stepper.lf.dump.name_of(&self.stepper.lf.proto),
+            junk.len()
+        );
+        // Another state at the same place may take the other side.
+        let place = |at: usize| self.points[at].state.place();
+        let mut sides: HashMap<_, Option<bool>> = HashMap::new();
+        for (at, node) in &self.nodes {
+            if junk.contains(at) {
+                continue;
+            }
+            node.open_sides(&junk, &mut Vec::new(), &mut |path, side| {
+                let known = sides.entry((place(*at), path.to_vec())).or_insert(side);
+                if *known != side {
+                    *known = None;
+                }
+            });
+        }
+        let mut is_new = false;
+        for (test, side) in sides.into_iter().filter_map(|(test, side)| Some((test, side?))) {
             is_new |= self.stepper.lf.open_sides.insert(test, side) != Some(side);
         }
         is_new
